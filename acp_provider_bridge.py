@@ -224,7 +224,7 @@ CASCADE_STAGES: Tuple[Dict[str, Any], ...] = (
         "provider": "gemini",
         "label": "Google Gemini",
         "env_var": "GEMINI_API_KEY",
-        "default_model": "gemini-2.5-flash",
+        "default_model": "gemini-helium",
     },
     {
         "stage": 4,
@@ -882,14 +882,14 @@ def _gemini_model_candidates(preferred_model: str, api_key: str, force_refresh: 
             for m in (
                 persisted,
                 clean_req,
-                "gemini-2.5-flash",
-                "gemini-2.0-flash",
-                "gemini-2.5-flash-lite",
-                "gemini-flash-latest",
+                "gemini-helium",
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
             )
             if m and m.lower() not in failed_set
         ]
-        return (fallback_list or [clean_req or "gemini-2.5-flash"]), False
+        return (fallback_list or [clean_req or "gemini-helium"]), False
 
     def _is_text_gemini(m: str) -> bool:
         ml = m.lower()
@@ -929,11 +929,10 @@ def _gemini_model_candidates(preferred_model: str, api_key: str, force_refresh: 
     # Prefer known-working fast flash models first so the first probe succeeds
     # without wasting time on deprecated or non-existent model IDs.
     for fixed in (
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-flash-latest",
-        "gemini-2.5-pro",
+        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
     ):
         _add(fixed)
     if clean_req and "preview" not in clean_req.lower():

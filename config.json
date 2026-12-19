@@ -145,7 +145,7 @@
         "--provider",
         "gemini",
         "--model",
-        "gemini-2.5-flash",
+        "gemini-helium",
         "--auto-approve",
         "false"
       ],
@@ -174,7 +174,7 @@
         "false"
       ],
       "timeout_seconds": 900,
-      "enabled": true,
+      "enabled": false,
       "zero_cost_only": true
     },
     {
@@ -339,7 +339,7 @@
         "false"
       ],
       "timeout_seconds": 900,
-      "enabled": true,
+      "enabled": false,
       "zero_cost_only": true
     }
   ],

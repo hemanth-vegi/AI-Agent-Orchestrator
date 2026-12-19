@@ -68,7 +68,7 @@ def test_sort_agents_for_intent_honors_explicit_preferred_agent_and_max_tier():
         {
             "name": "cline-gemini-flash",
             "type": "cline_cli",
-            "args": ["cline", "--provider", "gemini", "--model", "gemini-2.5-flash"],
+            "args": ["cline", "--provider", "gemini", "--model", "gemini-helium"],
         },
         {
             "name": "cline-nemotron-ultra",
@@ -350,6 +350,12 @@ def test_config_copilot_disabled_deprecated_models_removed_and_single_store():
     cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
     copilot = next(a for a in cfg["agents"] if a["name"] == "copilot")
     assert copilot["enabled"] is False
+    zai = next(a for a in cfg["agents"] if a["name"] == "cline-zai-glm")
+    assert zai["enabled"] is False
+    cohere = next(a for a in cfg["agents"] if a["name"] == "cline-cohere-direct")
+    assert cohere["enabled"] is False
+    gemini_agent = next(a for a in cfg["agents"] if a["name"] == "cline-gemini-flash")
+    assert "gemini-helium" in gemini_agent["args"]
 
     # Cloudflare route resolves policy_provider == "cloudflare" even though provider == "openai-compatible".
     cf_agent = next(a for a in cfg["agents"] if a["name"] == "cline-cloudflare-glm47-flash")
@@ -361,8 +367,16 @@ def test_config_copilot_disabled_deprecated_models_removed_and_single_store():
     # Deprecated/non-existent models removed from APPROVED_FREE_MODELS.
     gemini_models = provider_policy.APPROVED_FREE_MODELS["gemini"]
     groq_models = provider_policy.APPROVED_FREE_MODELS["groq"]
-    for bad in ("gemini-1.5-flash", "gemini-3.5-flash", "gemini-3.8-flash"):
+    for bad in ("gemini-1.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"):
         assert bad not in gemini_models
+    for current in ("gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"):
+        assert current in gemini_models
+        decision = provider_policy.evaluate_route({
+            "name": f"gemini-{current}",
+            "type": "cline_cli",
+            "args": ["--provider", "gemini", "--model", current],
+        })
+        assert decision.eligible is True
     assert "qwen/qwen3.8-27b" not in groq_models
 
     # Single persistent cooldown store: logs/cooldown_state.json is never created.
