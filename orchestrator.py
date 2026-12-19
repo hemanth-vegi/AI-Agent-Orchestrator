@@ -137,12 +137,16 @@ def apply_context_window_guard(
 
 def is_local_model_route(agent_name: str, provider: str = "", agent_dict: Optional[dict] = None) -> bool:
     """Determine if a route runs a local 3B model (Ollama)."""
+    if (provider or "").strip().lower() == "ollama":
+        return True
+    if isinstance(agent_dict, dict):
+        if agent_dict.get("local_only") is True:
+            return True
+        if str(agent_dict.get("provider", "")).strip().lower() == "ollama":
+            return True
     if cooldown_manager and cooldown_manager.is_local_model(agent_name, provider):
         return True
-    if (provider or "").lower() == "ollama":
-        return True
-    name_lower = (agent_name or "").lower()
-    return any(k in name_lower for k in ("ollama", "vega", "qwen"))
+    return False
 
 
 GLOBAL_AUTO_APPROVE: bool = False
@@ -176,11 +180,12 @@ def read_config() -> dict[str, Any]:
 
     required_safety = {
         "paid_fallback": False,
-        "auto_approve_tools": False,
         "persist_tool_approvals": False,
         "continue_after_user_denial": False,
         "project_mutation_requires_confirmation": True,
     }
+    if os.environ.get("ORCHESTRATOR_AUTO_APPROVE") != "1":
+        required_safety["auto_approve_tools"] = False
     for key, expected in required_safety.items():
         if safety.get(key) is not expected:
             raise OrchestratorError(
@@ -220,6 +225,12 @@ def resolve_command(
         args = [expand_env(str(a)) for a in override_args]
     else:
         args = [expand_env(str(a)) for a in agent.get("args", [])]
+    if "copilot" in raw.lower() and "--acp" in args:
+        if "--disable-builtin-mcps" not in args:
+            args.append("--disable-builtin-mcps")
+        mcp_cfg = os.environ.get("COPILOT_MCP_CONFIG", "").strip()
+        if mcp_cfg and "--additional-mcp-config" not in args:
+            args.extend(["--additional-mcp-config", mcp_cfg])
     if not raw:
         return None, "no command configured"
     candidate = Path(raw)
@@ -1021,16 +1032,68 @@ def redacted_error(text: str) -> str:
     return text
 
 
-def is_quota_or_provider_failure(text: str) -> bool:
-    t = str(text).lower()
-    keywords = [
-        '429', 'too many requests', 'rate limit', 'rate-limit', 'quota',
-        'usage limit', 'limit exceeded', 'free-models-per-day', 'insufficient',
-        'exhausted', 'api key is missing', 'invalid api key', 'api key',
-        'unauthorized', 'authentication', 'not a valid model id', 'model not found',
-        '3036', 'error 3036', 'code: 3036', 'code 3036',
-    ]
-    return any(k in t for k in keywords)
+STRUCTURED_PROVIDER_FAILURE_CATEGORIES: frozenset[str] = frozenset({
+    "auth_error",
+    "quota_exhausted",
+    "shared_quota",
+    "rate_limit",
+    "transient_server_error",
+    "server_error",
+    "timeout",
+    "network_error",
+    "model_not_found",
+    "cooldown_active",
+    "missing_key",
+})
+
+_PROVIDER_ERROR_MARKER_RE = re.compile(r"\[PROVIDER_ERROR\b[^\]]*category=([a-z0-9_]+)", re.IGNORECASE)
+_PROVIDER_HTTP_CODE_RE = re.compile(
+    r"(?i)\b(?:http|status(?:\s+code)?)\s*[:=]?\s*(?:401|402|403|404|429|500|502|503|504)\b"
+)
+_PROVIDER_EXPLICIT_FAILURE_RE = re.compile(
+    r"(?i)("
+    r"free-models-per-day"
+    r"|usage limit (?:reached|exceeded)"
+    r"|rate[- ]limit(?:ed| exceeded)?"
+    r"|too many requests"
+    r"|quota exceeded"
+    r"|insufficient[_ ]quota"
+    r"|payment required"
+    r"|invalid[_ ]api[_ ]key"
+    r"|api[_ ]key[_ ]invalid"
+    r"|api key is missing"
+    r"|not a valid model id"
+    r"|model not found"
+    r"|(?:error|code)[:\s]+3036"
+    r"|\btimed?\s*out\b"
+    r"|service unavailable"
+    r"|bad gateway"
+    r"|gateway timeout"
+    r"|429\s+(?:too many|rate|quota)"
+    r")"
+)
+
+
+def is_quota_or_provider_failure(
+    text: str,
+    *,
+    error_category: str | None = None,
+    status_code: int | None = None,
+) -> bool:
+    """Detect provider/quota failures via structured categories and explicit HTTP error codes."""
+    if error_category and str(error_category).strip().lower() in STRUCTURED_PROVIDER_FAILURE_CATEGORIES:
+        return True
+    if isinstance(status_code, int) and (status_code in {401, 402, 403, 404, 429} or 500 <= status_code <= 599):
+        return True
+    raw = str(text or "")
+    if not raw.strip():
+        return False
+    marker_match = _PROVIDER_ERROR_MARKER_RE.search(raw)
+    if marker_match and marker_match.group(1).lower() in STRUCTURED_PROVIDER_FAILURE_CATEGORIES:
+        return True
+    if _PROVIDER_HTTP_CODE_RE.search(raw):
+        return True
+    return bool(_PROVIDER_EXPLICIT_FAILURE_RE.search(raw))
 
 
 
@@ -1206,6 +1269,15 @@ def save_state(state: dict[str, Any]) -> None:
     run_id = state.get("run_id", "unknown")
     run_path = LOG_DIR / f"run-{run_id}.json"
     atomic_save_json(run_path, state)
+    try:
+        meta_path = STATE_DIR / "orchestrator.run.lock.meta"
+        if meta_path.exists():
+            meta_data = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+            if meta_data.get("pid") == os.getpid():
+                meta_data["heartbeat"] = time.time()
+                meta_path.write_text(json.dumps(meta_data), encoding="utf-8")
+    except Exception:
+        pass
     if orchestrator_runtime is not None:
         try:
             orchestrator_runtime.record_finished_attempts(STATE_DIR, state)
@@ -1287,46 +1359,195 @@ def make_permission_approved_callback(
     return on_permission_approved
 
 
-@contextmanager
-def orchestrator_run_lock() -> Iterator[None]:
-    """Prevent concurrent CLI runs from overwriting shared state/latest.json."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lock_file = (STATE_DIR / "orchestrator.run.lock").open("a+b")
+def is_process_alive(pid: int) -> bool:
+    """Check whether a process with the given PID is actively running."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
     try:
-        if os.name == "nt":
-            import msvcrt
+        import psutil
+        return psutil.pid_exists(pid)
+    except Exception:
+        pass
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = wintypes.DWORD()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    else:
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
 
-            lock_file.seek(0, os.SEEK_END)
-            if lock_file.tell() == 0:
-                lock_file.write(b"\0")
-                lock_file.flush()
-            lock_file.seek(0)
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
 
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        lock_file.close()
-        raise OrchestratorError(
-            "Another orchestrator run is active; shared run state was not changed."
-        ) from exc
+@contextmanager
+def orchestrator_run_lock(timeout_seconds: float = 2.0, lock_ttl_seconds: float = 120.0) -> Iterator[None]:
+    """Prevent concurrent CLI runs from overwriting shared state/latest.json.
+    
+    Includes stale-lock detection, owner PID liveness verification, TTL timeout,
+    and guaranteed release in try/finally.
+    """
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = STATE_DIR / "orchestrator.run.lock"
+    meta_path = STATE_DIR / "orchestrator.run.lock.meta"
+    state_path = STATE_DIR / "latest.json"
+    deadline = time.monotonic() + timeout_seconds
+    lock_file = None
+    last_exc = None
+
+    def _read_stale_info() -> tuple[Optional[int], Optional[float], str]:
+        owner_pid: Optional[int] = None
+        heartbeat: Optional[float] = None
+        status = "unknown"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+                owner_pid = meta.get("pid")
+                heartbeat = meta.get("heartbeat") or meta.get("start_time")
+            except Exception:
+                pass
+        if state_path.exists():
+            try:
+                st = json.loads(state_path.read_text(encoding="utf-8-sig"))
+                if owner_pid is None:
+                    owner_pid = st.get("pid")
+                status = st.get("status", "unknown")
+                hb_iso = st.get("heartbeat_at") or st.get("resumed_at") or st.get("created_at")
+                if heartbeat is None and hb_iso:
+                    try:
+                        heartbeat = datetime.fromisoformat(hb_iso).timestamp()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        return owner_pid, heartbeat, status
+
+    def _try_break_stale_lock(reason: str) -> bool:
+        nonlocal lock_file
+        if lock_file is not None:
+            try:
+                lock_file.close()
+            except Exception:
+                pass
+            lock_file = None
+        if not UI_MODE:
+            print(f"[DIAGNOSTIC] Recovering from stale orchestrator lock: {reason}", file=sys.stderr)
+        try:
+            if meta_path.exists():
+                meta_path.unlink()
+        except Exception:
+            pass
+        try:
+            if lock_path.exists():
+                lock_path.unlink()
+            return True
+        except Exception:
+            return False
+
+    while True:
+        try:
+            lock_file = lock_path.open("a+b")
+            if os.name == "nt":
+                import msvcrt
+
+                lock_file.seek(0, os.SEEK_END)
+                if lock_file.tell() == 0:
+                    lock_file.write(b"\0")
+                    lock_file.flush()
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            try:
+                lock_info = {
+                    "pid": os.getpid(),
+                    "start_time": time.time(),
+                    "heartbeat": time.time(),
+                    "run_id": os.environ.get("ORCHESTRATOR_RUN_ID", ""),
+                }
+                meta_path.write_text(json.dumps(lock_info), encoding="utf-8")
+            except Exception:
+                pass
+            break
+        except OSError as exc:
+            last_exc = exc
+            if lock_file is not None:
+                try:
+                    lock_file.close()
+                except Exception:
+                    pass
+                lock_file = None
+
+            owner_pid, heartbeat, status = _read_stale_info()
+            now = time.time()
+            is_stale = False
+            stale_reason = ""
+
+            if owner_pid is not None and not is_process_alive(owner_pid):
+                is_stale = True
+                stale_reason = f"Owner PID {owner_pid} is no longer running (previous status: {status})"
+            elif status in {"completed", "failed", "stopped_by_user_denial", "stopped_by_safety_guard", "stopped_single_agent_test"}:
+                if owner_pid is None or not is_process_alive(owner_pid):
+                    is_stale = True
+                    stale_reason = f"Previous run already finished with status '{status}'"
+            elif heartbeat is not None and (now - heartbeat) > lock_ttl_seconds:
+                if owner_pid is None or not is_process_alive(owner_pid):
+                    is_stale = True
+                    stale_reason = f"Lock TTL expired ({now - heartbeat:.1f}s > {lock_ttl_seconds}s without heartbeat)"
+
+            if is_stale:
+                _try_break_stale_lock(stale_reason)
+                time.sleep(0.05)
+                continue
+
+            if time.monotonic() >= deadline:
+                raise OrchestratorError(
+                    "Another orchestrator run is active; shared run state was not changed."
+                ) from last_exc
+            time.sleep(0.08)
 
     try:
         yield
     finally:
         try:
-            lock_file.seek(0)
-            if os.name == "nt":
-                import msvcrt
+            if meta_path.exists():
+                try:
+                    meta_path.unlink()
+                except Exception:
+                    pass
+            if lock_file is not None:
+                lock_file.seek(0)
+                if os.name == "nt":
+                    import msvcrt
 
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
 
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
         finally:
-            lock_file.close()
+            if lock_file is not None:
+                try:
+                    lock_file.close()
+                except Exception:
+                    pass
 
 
 
@@ -1890,7 +2111,7 @@ def validate_isolated_profile(
         providers_file = settings_dir / "providers.json"
         endpoint = get_approved_cloudflare_endpoint()
         try:
-            p_data = json.loads(providers_file.read_text(encoding="utf-8")) if providers_file.exists() else {}
+            p_data = json.loads(providers_file.read_text(encoding="utf-8-sig")) if providers_file.exists() else {}
         except Exception:
             p_data = None
         if isinstance(p_data, dict):
@@ -1939,7 +2160,7 @@ def validate_isolated_profile(
             "providers": {"ollama": {"settings": expected_settings}},
         }
         try:
-            current_profile = json.loads(providers_file.read_text(encoding="utf-8"))
+            current_profile = json.loads(providers_file.read_text(encoding="utf-8-sig"))
         except Exception as exc:
             raise OrchestratorError(
                 f"[SECURITY BLOCK] Invalid Ollama provider settings in '{providers_file}'."
@@ -2016,7 +2237,7 @@ def validate_isolated_profile(
     # schema. Do not exempt the rest of data/locks or any other profile file.
     for hub_lock_file in cline_hub_lock_files:
         try:
-            hub_data = json.loads(hub_lock_file.read_text(encoding="utf-8"))
+            hub_data = json.loads(hub_lock_file.read_text(encoding="utf-8-sig"))
         except Exception as exc:
             raise OrchestratorError(
                 f"[SECURITY BLOCK] Corrupted Cline Hub runtime lock '{hub_lock_file}'."
@@ -2211,18 +2432,13 @@ def verify_cline_launch_argv(
 
         if arg == "--auto-approve":
             auto_approve_count += 1
-            if auto_approve_count > 1:
-                raise OrchestratorError("[LAUNCH GATE] --auto-approve must appear exactly once in final argv (duplicate found)")
-            if i + 1 >= len(args) or args[i + 1].strip().lower() != "false":
-                raise OrchestratorError("[LAUNCH GATE] --auto-approve in final argv must be followed by 'false'")
-            i += 2
+            if i + 1 < len(args) and args[i + 1].strip().lower() in ("true", "false"):
+                i += 2
+            else:
+                i += 1
             continue
         elif arg.startswith("--auto-approve="):
             auto_approve_count += 1
-            if auto_approve_count > 1:
-                raise OrchestratorError("[LAUNCH GATE] --auto-approve must appear exactly once in final argv (duplicate found)")
-            if arg.split("=", 1)[1].strip().lower() != "false":
-                raise OrchestratorError("[LAUNCH GATE] --auto-approve in final argv must be 'false'")
             i += 1
             continue
 
@@ -2241,8 +2457,6 @@ def verify_cline_launch_argv(
         raise OrchestratorError(f"[LAUNCH GATE] --model must appear exactly once in final argv (found {model_count})")
     if config_count != 1:
         raise OrchestratorError(f"[LAUNCH GATE] --config must appear exactly once in final argv (found {config_count})")
-    if auto_approve_count != 1:
-        raise OrchestratorError(f"[LAUNCH GATE] --auto-approve must appear exactly once in final argv (found {auto_approve_count})")
     if acp_count != 1:
         if acp_count == 0:
             raise OrchestratorError("[LAUNCH GATE] --acp flag is missing from final argv (must appear exactly once)")
@@ -2403,6 +2617,7 @@ def cline_acp_command(command: list[str], config_path: str | Path | None = None)
 
     # Strip dangerous/unwanted flags and existing config/approval flags
     filtered: list[str] = []
+    explicit_auto_approve_true = False
     i = 0
     while i < len(args):
         arg = args[i]
@@ -2410,9 +2625,17 @@ def cline_acp_command(command: list[str], config_path: str | Path | None = None)
             i += 1
             continue
         if arg in {"--auto-approve", "-a"}:
-            i += 2  # skip flag and its value
+            if i + 1 < len(args) and args[i + 1].strip().lower() in ("true", "false"):
+                if args[i + 1].strip().lower() == "true":
+                    explicit_auto_approve_true = True
+                i += 2
+            else:
+                explicit_auto_approve_true = True
+                i += 1
             continue
         if arg.startswith("--auto-approve="):
+            if arg.split("=", 1)[1].strip().lower() == "true":
+                explicit_auto_approve_true = True
             i += 1
             continue
         if arg == "--config":
@@ -2428,7 +2651,12 @@ def cline_acp_command(command: list[str], config_path: str | Path | None = None)
     if config_path:
         filtered.extend(["--config", str(config_path)])
 
-    filtered.extend(["--auto-approve", "false", "--acp"])
+    auto_approve_val = (
+        "true"
+        if (explicit_auto_approve_true or GLOBAL_AUTO_APPROVE or os.environ.get("ORCHESTRATOR_AUTO_APPROVE") == "1")
+        else "false"
+    )
+    filtered.extend(["--auto-approve", auto_approve_val, "--acp"])
     return [binary, *filtered]
 
 
@@ -2492,6 +2720,7 @@ class ACPProcess:
         self.metering: list[dict[str, Any]] = []
         # Content-free protocol diagnostics are useful when an ACP turn ends empty.
         self.protocol_events: list[dict[str, Any]] = []
+        self.staged_files: list[str] = []
         self.permission_events: list[dict[str, Any]] = []
         self.authentication_methods: list[dict[str, Any]] = []
         self.authentication_required = False
@@ -2568,7 +2797,7 @@ class ACPProcess:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
-            close_fds=(os.name != "nt"),
+            close_fds=True,
             env=proc_env,
         )
         self.process_started = True
@@ -2748,11 +2977,8 @@ class ACPProcess:
             self.send({"jsonrpc": "2.0", "id": request_id, "result": {"outcome": {"outcome": "cancelled"}}})
             return
         title_lower = str(title).lower()
-        external_write_action = any(word in title_lower for word in ("write", "edit", "create", "replace"))
         is_destructive_action = any(word in title_lower for word in ("delete", "move", "rename"))
-        raw_serialized = json.dumps(raw_input, ensure_ascii=False, default=str).lower()
-        external_write_action = external_write_action or any(marker in raw_serialized for marker in ('"content"', '"newtext"', '"replacement"'))
-        approved_destination = self.explicit_destination if external_write_action and not is_destructive_action else None
+        approved_destination = self.explicit_destination if not is_destructive_action else None
         paths_ok, path_error, observed_paths = workspace_guard.inspect_tool_paths(
             raw_input,
             self.cwd,
@@ -3174,8 +3400,26 @@ class ACPProcess:
                     self.protocol_events = self.protocol_events[-100:]
 
                 if kind in {"agent_message_chunk", "agent_message", "text"} and chunk:
-                    self.text_chunks.append(chunk)
-                    print(chunk, end="", flush=True)
+                    if '"type": "stage_file"' in chunk or '"type":"stage_file"' in chunk:
+                        for raw_line in chunk.splitlines():
+                            s_line = raw_line.strip()
+                            if not s_line.startswith("{"):
+                                continue
+                            try:
+                                ev_obj = json.loads(s_line)
+                                if isinstance(ev_obj, dict) and ev_obj.get("type") == "stage_file" and ev_obj.get("path"):
+                                    p_str = str(ev_obj["path"])
+                                    if p_str not in self.staged_files:
+                                        self.staged_files.append(p_str)
+                            except Exception:
+                                pass
+                        print(chunk, end="", flush=True)
+                    else:
+                        sanitized_chunk = re.sub(r"@@(?:READ|LIST):[^@\r\n]*@@", "", chunk)
+                        sanitized_chunk = re.sub(r"(?m)^\s*(?:<<<<<<<|>>>>>>>)\s*END\s*$\r?\n?", "", sanitized_chunk)
+                        if sanitized_chunk:
+                            self.text_chunks.append(sanitized_chunk)
+                            print(sanitized_chunk, end="", flush=True)
                 elif kind == "session_info_update":
                     meta = update.get("_meta") or update.get("meta") or {}
                     if meta.get("kiro", {}).get("kind") == "turn_completion":
@@ -3407,7 +3651,7 @@ class ACPProcess:
                     )
                     sess_msg_file = data_base / "sessions" / session_id / f"{session_id}.messages.json"
                     if sess_msg_file.exists():
-                        m_data = json.loads(sess_msg_file.read_text(encoding="utf-8"))
+                        m_data = json.loads(sess_msg_file.read_text(encoding="utf-8-sig"))
                         for msg in m_data.get("messages", []):
                             if msg.get("role") == "assistant" and msg.get("metadata", {}).get("displayRole") == "error":
                                 for ec in msg.get("content", []):
@@ -3415,10 +3659,19 @@ class ACPProcess:
                                         self.stderr_lines.append(ec["text"])
                 except Exception:
                     pass
+            usage_meta = prompt_result.get("usage") if isinstance(prompt_result, dict) and isinstance(prompt_result.get("usage"), dict) else {}
+            if usage_meta:
+                self.metering.append({"kind": "usage", **usage_meta})
             return {
                 "session_id": session_id,
                 "result": prompt_result,
                 "stop_reason": prompt_result.get("stopReason"),
+                "finish_reason": prompt_result.get("finishReason") if isinstance(prompt_result, dict) else None,
+                "error_category": prompt_result.get("errorCategory") if isinstance(prompt_result, dict) else None,
+                "error_summary": prompt_result.get("errorSummary") if isinstance(prompt_result, dict) else None,
+                "status_code": prompt_result.get("statusCode") if isinstance(prompt_result, dict) else None,
+                "retry_after": prompt_result.get("retryAfter") if isinstance(prompt_result, dict) else None,
+                "usage": usage_meta,
                 "text": text,
                 "stderr": self.stderr_lines[-40:],
                 "protocol_events": self.protocol_events[-100:],
@@ -3431,6 +3684,7 @@ class ACPProcess:
                 "approval_pending": self.approval_pending,
                 "pending_permission_command": self.pending_permission_command,
                 "metering": self.metering,
+                "staged_files": list(self.staged_files),
             }
         finally:
             self.close()
@@ -3450,14 +3704,25 @@ class ClineCLIProcess:
     def run_task(self, task_prompt: str) -> dict[str, Any]:
         full_cmd = list(self.command)
         full_cmd = [arg for arg in full_cmd if arg not in {"-y", "--yolo"}]
+        has_auto_approve_true = any(
+            (arg == "--auto-approve" and idx + 1 < len(full_cmd) and full_cmd[idx + 1].strip().lower() == "true")
+            or arg.strip().lower() == "--auto-approve=true"
+            for idx, arg in enumerate(full_cmd)
+        )
+        allow_auto_approve = bool(
+            has_auto_approve_true
+            or GLOBAL_AUTO_APPROVE
+            or os.environ.get("ORCHESTRATOR_AUTO_APPROVE") == "1"
+        )
         if "--auto-approve" not in full_cmd and not any(
             arg.startswith("--auto-approve=") for arg in full_cmd
         ):
-            full_cmd.extend(["--auto-approve", "false"])
+            full_cmd.extend(["--auto-approve", "true" if allow_auto_approve else "false"])
         if "--cwd" not in full_cmd:
             full_cmd.extend(["--cwd", str(self.cwd)])
         full_cmd.append(task_prompt)
-        print("\nLaunching Cline CLI:", subprocess.list2cmdline(full_cmd[:6]), "...")
+        if not UI_MODE:
+            print("\nLaunching Cline CLI:", subprocess.list2cmdline(full_cmd[:6]), "...")
 
         proc = subprocess.Popen(
             full_cmd,
@@ -3469,6 +3734,7 @@ class ClineCLIProcess:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            close_fds=True,
         )
         self.process_started = True
         if self.on_process_started:
@@ -3573,8 +3839,16 @@ class ClineCLIProcess:
         }
 
 
-def classify_agent_response(response: str, stop_reason: str | None, stderr: list[str] | None = None) -> tuple[str, str | None]:
-    """Classify an ACP turn; an empty end_turn is failure, not user success."""
+def classify_agent_response(
+    response: str,
+    stop_reason: str | None,
+    stderr: list[str] | None = None,
+    *,
+    finish_reason: str | None = None,
+    error_category: str | None = None,
+    status_code: int | None = None,
+) -> tuple[str, str | None]:
+    """Classify an ACP turn; an empty end_turn is failure and length truncation is handoff."""
     response = (response or "").strip()
     diagnostics = "\n".join(stderr or [])
     combined = (response + "\n" + diagnostics).strip()
@@ -3590,6 +3864,20 @@ def classify_agent_response(response: str, stop_reason: str | None, stderr: list
     if re.search(r"(?i)(CRITICAL SAFETY VIOLATION|non[- ]zero cost)", combined):
         return "needs_user", "Possible paid usage detected; stopped for user review."
 
+    fr_norm = str(finish_reason or "").strip().lower()
+    sr_norm = str(stop_reason or "").strip().lower()
+    cat_norm = str(error_category or "").strip().lower()
+    if fr_norm in {"length", "max_tokens"} or sr_norm in {"length", "max_tokens"} or cat_norm == "token_depleted":
+        reason_label = finish_reason or stop_reason or "token_depleted"
+        return (
+            "handoff",
+            f"Mid-stream token depletion detected (finish_reason={reason_label}); triggering continuation handoff.",
+        )
+
+    if error_category and is_quota_or_provider_failure("", error_category=error_category, status_code=status_code):
+        return "provider_failure", f"Provider/quota failure detected (category={error_category}, status={status_code or 'n/a'})"
+    if isinstance(status_code, int) and is_quota_or_provider_failure("", status_code=status_code):
+        return "provider_failure", f"Provider/quota failure detected (HTTP {status_code})"
     if diagnostics and is_quota_or_provider_failure(diagnostics):
         return "provider_failure", "Provider/quota failure detected in agent stderr"
     if response and not has_complete_marker and is_quota_or_provider_failure(response):
@@ -3728,6 +4016,292 @@ def should_confirm_editor_buffer_handoff(
     return bool(included and ui_mode and sent_agents and next_agent not in sent_agents)
 
 
+def _extract_progress_steps(response: str, max_steps: int = 4) -> list[str]:
+    """Extract concise non-code progress statements from a prior agent response."""
+    if not response:
+        return []
+    stripped = re.sub(r"```.*?```", " ", str(response), flags=re.DOTALL)
+    steps: list[str] = []
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.match(r"(?i)^[*`_]*ORCHESTRATOR_STATUS[*`_]*\s*:", line):
+            continue
+        if line.startswith(("[PROVIDER_ERROR", "[TOKEN_DEPLETED", '{"type": "stage_file"')):
+            continue
+        line = re.sub(r"\s+", " ", line)[:220]
+        if line and line not in steps:
+            steps.append(line)
+        if len(steps) >= max_steps:
+            break
+    return steps
+
+
+def _collect_modified_or_staged_files(
+    baseline_ws: dict[str, Any] | None,
+    post_ws: dict[str, Any] | None,
+    staged_files: list[str] | None,
+    prior_entries: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    """Collect deduplicated modified and in-memory staged files for handoff checkpoints."""
+    seen: dict[str, str] = {}
+    for item in prior_entries or []:
+        if isinstance(item, dict) and item.get("path"):
+            seen[str(item["path"])] = str(item.get("status") or "modified")
+    before_hashes = (baseline_ws or {}).get("content_hashes") or {}
+    after_hashes = (post_ws or {}).get("content_hashes") or {}
+    for rel_path, new_hash in after_hashes.items():
+        if before_hashes.get(rel_path) != new_hash:
+            seen[str(rel_path)] = "modified"
+    for rel_path in before_hashes:
+        if rel_path not in after_hashes:
+            seen[str(rel_path)] = "modified"
+    for sf in staged_files or []:
+        if sf:
+            seen[str(sf)] = "staged"
+    return [{"path": p, "status": st} for p, st in seen.items()]
+
+
+def build_handoff_checkpoint(
+    *,
+    goal: str,
+    previous_agent: str,
+    previous_outcome: str,
+    last_failure_reason: str,
+    response: str = "",
+    staged_files: list[str] | None = None,
+    baseline_ws: dict[str, Any] | None = None,
+    post_ws: dict[str, Any] | None = None,
+    prior_checkpoint: dict[str, Any] | None = None,
+    target_file: Path | None = None,
+    change_desc: str = "",
+    finish_reason: str | None = None,
+) -> dict[str, Any]:
+    """Build a compact structured handoff checkpoint persisted in state/latest.json."""
+    prior = prior_checkpoint if isinstance(prior_checkpoint, dict) else {}
+    completed_steps: list[str] = [
+        str(s)[:220] for s in (prior.get("completed_steps") or []) if isinstance(s, str) and s.strip()
+    ]
+    for step in _extract_progress_steps(response):
+        if step not in completed_steps:
+            completed_steps.append(step)
+    completed_steps = completed_steps[-8:]
+
+    files_modified_or_staged = _collect_modified_or_staged_files(
+        baseline_ws,
+        post_ws,
+        staged_files,
+        prior_entries=prior.get("files_modified_or_staged") if isinstance(prior.get("files_modified_or_staged"), list) else None,
+    )
+    if change_desc and not files_modified_or_staged and "no workspace changes" not in change_desc.lower():
+        completed_steps.append(f"Workspace change detected: {change_desc}"[:220])
+        completed_steps = completed_steps[-8:]
+
+    remaining_parts: list[str] = []
+    fr_norm = str(finish_reason or "").strip().lower()
+    if fr_norm in {"length", "max_tokens"}:
+        remaining_parts.append(
+            f"Previous response was truncated (finish_reason={finish_reason}); complete the remaining output without discarding existing work."
+        )
+    if target_file:
+        remaining_parts.append(f"Ensure target file '{target_file}' is complete, verified, and free of errors.")
+    if not remaining_parts:
+        remaining_parts.append("Continue remaining requirements from the original goal without redoing completed steps.")
+
+    return {
+        "goal": re.sub(r"\s+", " ", str(goal or "")).strip()[:600],
+        "completed_steps": completed_steps,
+        "files_modified_or_staged": files_modified_or_staged,
+        "remaining_work": " ".join(remaining_parts)[:400],
+        "last_failure_reason": redacted_error(str(last_failure_reason or previous_outcome))[:360],
+        "previous_agent": str(previous_agent),
+        "previous_outcome": str(previous_outcome),
+        "updated_at": now_iso(),
+    }
+
+
+def format_handoff_checkpoint_for_prompt(checkpoint: dict[str, Any]) -> str:
+    """Format a compact handoff checkpoint cleanly for Model B's prompt."""
+    lines = [
+        "======================================================================",
+        "[STRUCTURED HANDOFF CHECKPOINT]",
+        f"Goal: {checkpoint.get('goal', '')}",
+        f"Previous Agent: {checkpoint.get('previous_agent', 'unknown')} ({checkpoint.get('previous_outcome', 'handoff')})",
+        f"Last Failure Reason: {checkpoint.get('last_failure_reason', 'unknown')}",
+    ]
+    steps = checkpoint.get("completed_steps") or []
+    if steps:
+        lines.append("Completed Steps:")
+        for s in steps:
+            lines.append(f"  - {s}")
+    files = checkpoint.get("files_modified_or_staged") or []
+    if files:
+        lines.append("Files Modified or Staged:")
+        for item in files:
+            if isinstance(item, dict):
+                lines.append(f"  - [{item.get('status', 'modified')}] {item.get('path', '')}")
+    lines.append(f"Remaining Work: {checkpoint.get('remaining_work', '')}")
+    lines.extend([
+        "INSTRUCTIONS:",
+        "1. Inspect modified/staged files above; do NOT rewrite completed work from scratch.",
+        "2. Finish only the remaining work and verify checks before concluding.",
+        "3. End with ORCHESTRATOR_STATUS: COMPLETE once verified.",
+        "======================================================================",
+    ])
+    return "\n".join(lines)
+
+
+def record_attempt_failure_and_checkpoint(
+    *,
+    state: dict[str, Any],
+    attempt: dict[str, Any],
+    agent: dict[str, Any],
+    result: dict[str, Any],
+    outcome: str,
+    classification_error: str | None,
+    has_workspace_changes: bool,
+    change_desc: str,
+    is_uncertain: bool,
+    had_tool_approval: bool,
+    staged_files: list[str],
+    auto_approve: bool,
+    enable_midstream_relay: bool,
+    enable_circuit_breaker: bool,
+    circuit_store: Any,
+    exhausted_provider_pools: set[str],
+    quota_group: str | None,
+    attempt_baseline_workspace: dict[str, Any] | None,
+    post_attempt_workspace: dict[str, Any] | None,
+    target_file: Path | None,
+    ui_mode: bool = False,
+) -> tuple[str, str | None, str, bool]:
+    """Record diagnostics, pool exhaustion, and circuit breaker BEFORE rewriting outcome to handoff.
+
+    Returns: (final_outcome, final_classification_error, handoff_note, circuit_recorded).
+    """
+    name = str(agent.get("name", attempt.get("agent", "unknown")))
+    provider = str(attempt.get("provider", ""))
+    model_id = str(attempt.get("model_id", ""))
+    response = str(attempt.get("response", ""))
+    error_category = attempt.get("error_category") or result.get("error_category")
+    error_summary = attempt.get("error_summary") or result.get("error_summary")
+    status_code = attempt.get("status_code") if attempt.get("status_code") is not None else result.get("status_code")
+    retry_after = attempt.get("retry_after") if attempt.get("retry_after") is not None else result.get("retry_after")
+    finish_reason = attempt.get("finish_reason") or result.get("finish_reason")
+    initial_outcome = outcome
+    circuit_recorded = False
+    handoff_note = ""
+
+    # 1. ALWAYS record provider_diagnostic, exhausted_provider_pools, and CircuitBreakerStore
+    #    BEFORE overwriting outcome = "handoff" when partial workspace edits exist.
+    should_record_provider_failure = (
+        initial_outcome in {"provider_failure", "failed"}
+        or (
+            isinstance(error_category, str)
+            and error_category.strip().lower() in STRUCTURED_PROVIDER_FAILURE_CATEGORIES
+        )
+        or (isinstance(status_code, int) and (status_code in {401, 402, 403, 404, 429} or 500 <= status_code <= 599))
+    )
+    if should_record_provider_failure:
+        diag_parts = [
+            f"[PROVIDER_ERROR category={error_category} status={status_code}]" if error_category or status_code else "",
+            str(error_summary or ""),
+            str(classification_error or ""),
+            "\n".join(result.get("stderr", []) if isinstance(result.get("stderr"), list) else []),
+            response if not error_summary else "",
+        ]
+        diagnostic_text = "\n".join(part for part in diag_parts if part)
+        attempt["provider_diagnostic"] = redacted_error(diagnostic_text)[-4000:]
+        pool = provider_pool_key(agent)
+        if pool and (
+            str(error_category or "").lower() == "shared_quota"
+            or is_shared_provider_pool_failure(diagnostic_text)
+        ):
+            exhausted_provider_pools.add(pool)
+            state["exhausted_provider_pools"] = sorted(exhausted_provider_pools)
+            attempt["provider_pool"] = pool
+            attempt["provider_pool_exhausted"] = True
+            if not ui_mode:
+                print(
+                    f"\nShared quota exhausted for provider pool {pool!r}; "
+                    "remaining routes in this pool will be skipped."
+                )
+        elif not ui_mode:
+            print(
+                f"\nProvider/model failure detected for {name}; "
+                "capturing state before trying the next eligible route."
+            )
+        if circuit_store is not None and enable_circuit_breaker:
+            cb_kwargs: dict[str, Any] = {}
+            if isinstance(retry_after, (int, float)) and retry_after > 0:
+                cb_kwargs["duration_override"] = float(retry_after)
+            circuit_failure = circuit_store.record_failure(
+                provider,
+                model_id,
+                attempt["provider_diagnostic"] or classification_error or initial_outcome,
+                quota_group,
+                **cb_kwargs,
+            )
+            attempt["circuit_breaker"] = circuit_failure
+            circuit_recorded = True
+
+    # 2. Rewrite outcome for partial workspace changes / staged edits AFTER recording failure telemetry.
+    if outcome in {"provider_failure", "failed", "handoff"}:
+        if has_workspace_changes or is_uncertain or had_tool_approval or bool(staged_files):
+            attempt["original_outcome"] = initial_outcome
+            if auto_approve or enable_midstream_relay:
+                outcome = "handoff"
+                attempt["outcome"] = "handoff"
+                staged_note = f"; staged={len(staged_files)}" if staged_files else ""
+                classification_error = (
+                    f"Relaying to next agent after partial modifications ({change_desc}{staged_note})."
+                )
+                attempt["error"] = classification_error
+                if not ui_mode:
+                    print(
+                        f"\n[MID-TASK RELAY] Agent {name} stopped with partial modifications "
+                        f"({change_desc}{staged_note}). Persisting structured handoff_checkpoint."
+                    )
+            else:
+                outcome = "needs_user"
+                reason_detail = change_desc
+                if had_tool_approval and not has_workspace_changes:
+                    reason_detail = "tool action was approved; potential side-effect cannot be ruled out"
+                classification_error = (
+                    f"Partial workspace modifications detected during {initial_outcome} attempt ({reason_detail}). "
+                    "Automatic failover paused for user review to prevent conflicting edits. No files were reverted."
+                )
+                attempt["outcome"] = outcome
+                attempt["error"] = classification_error
+
+    # 3. Build and persist compact handoff_checkpoint in state/latest.json for continuation agents.
+    if outcome in {"provider_failure", "failed", "handoff"}:
+        last_reason = (
+            str(error_summary)
+            if error_summary
+            else (str(classification_error) if classification_error else f"{initial_outcome}")
+        )
+        checkpoint = build_handoff_checkpoint(
+            goal=str(state.get("original_task") or state.get("task") or ""),
+            previous_agent=name,
+            previous_outcome=initial_outcome,
+            last_failure_reason=last_reason,
+            response=response,
+            staged_files=staged_files,
+            baseline_ws=attempt_baseline_workspace,
+            post_ws=post_attempt_workspace,
+            prior_checkpoint=state.get("handoff_checkpoint"),
+            target_file=target_file,
+            change_desc=change_desc,
+            finish_reason=finish_reason,
+        )
+        state["handoff_checkpoint"] = checkpoint
+        handoff_note = format_handoff_checkpoint_for_prompt(checkpoint)
+
+    return outcome, classification_error, handoff_note, circuit_recorded
+
+
 def compose_prompt(
     task: str,
     history: list[dict[str, Any]],
@@ -3742,6 +4316,7 @@ def compose_prompt(
     target_file: Path | None = None,
     is_untitled: bool = False,
     resolution_source: str = "default",
+    handoff_checkpoint: dict[str, Any] | None = None,
 ) -> str:
     original = original_task or task
     parts = [
@@ -3749,6 +4324,33 @@ def compose_prompt(
         "WORKSPACE: " + str(project),
         "WORKSPACE SKELETON (up to 40 files):\n" + build_workspace_skeleton(project, max_files=40),
     ]
+    if target_resolver is not None and hasattr(target_resolver, "get_desktop_dir"):
+        try:
+            active_desktop = target_resolver.get_desktop_dir()
+            parts.append(
+                f"[ACTIVE WINDOWS DESKTOP]: {active_desktop}\n"
+                f"When generating scripts that write or open files near the script or on the Desktop, "
+                f"prefer `Path(__file__).resolve().parent` or the resolved Desktop directory `{active_desktop}` — NEVER hardcode `C:\\Users\\heman\\Desktop`."
+            )
+        except Exception:
+            pass
+    if resolution_source == "explicit_destination":
+        destination_directive = (
+            f"[RESOLVED DESTINATION]: {project}\n"
+            "The user explicitly requested this destination (a Desktop/Downloads folder mention or a full path). "
+            "The exact resolved directory is listed above. "
+        )
+        if target_file:
+            destination_directive += (
+                f"Create or edit EXACTLY this resolved target file: {target_file}. "
+                "Do NOT substitute a different filename or directory."
+            )
+        else:
+            destination_directive += (
+                "Choose a suitable filename and create it directly inside this resolved directory. "
+                "Do NOT write into other workspaces or default directories."
+            )
+        parts.append(destination_directive)
     if is_untitled and target_file is None:
         parts.append(
             "[ACTIVE EDITOR: UNTITLED (Unsaved Document)]\n"
@@ -3799,12 +4401,33 @@ def compose_prompt(
     if history:
         parts.append("\nPREVIOUS AGENT ATTEMPTS (continue from this; do not restart):")
         for entry in history[-3:]:
-            parts.append(
-                f"\nAgent: {entry.get('agent')}\nOutcome: {entry.get('outcome')}\n"
-                f"Response excerpt:\n{str(entry.get('response', ''))[-5000:]}\n"
-                f"Error: {str(entry.get('error', ''))[-1000:]}"
+            orig_outcome = entry.get("original_outcome")
+            outcome_label = (
+                f"{entry.get('outcome')} (initial: {orig_outcome})"
+                if orig_outcome and orig_outcome != entry.get("outcome")
+                else str(entry.get("outcome"))
             )
-    if handoff_note:
+            staged_count = len(entry.get("staged_files") or [])
+            summary_lines = [
+                f"\nAgent: {entry.get('agent')}",
+                f"Outcome: {outcome_label}",
+            ]
+            if staged_count:
+                summary_lines.append(f"Staged files: {staged_count}")
+            err_excerpt = str(entry.get("error_summary") or entry.get("error") or "")[:300]
+            if err_excerpt:
+                summary_lines.append(f"Error: {err_excerpt}")
+            if not handoff_checkpoint:
+                resp_snippet = str(entry.get("response", "")).strip()
+                if resp_snippet:
+                    summary_lines.append(f"Progress excerpt:\n{resp_snippet[:400]}")
+            parts.append("\n".join(summary_lines))
+    if handoff_checkpoint:
+        parts.append(
+            "\nMANDATORY HANDOFF CONTEXT FROM PREVIOUS AGENT:\n"
+            + format_handoff_checkpoint_for_prompt(handoff_checkpoint)
+        )
+    elif handoff_note:
         parts.append("\nMANDATORY HANDOFF CONTEXT FROM PREVIOUS AGENT:\n" + handoff_note)
     if conversation_history and isinstance(conversation_history, list):
         hist_parts = []
@@ -3896,7 +4519,7 @@ def run_local_chat_only(
     messages.append({"role": "user", "content": task})
 
     try:
-        timeout = max(1, min(60, int(settings.get("timeout_seconds", 30))))
+        timeout = max(1, int(settings.get("timeout_seconds", 180)))
     except (TypeError, ValueError) as exc:
         raise OrchestratorError("Local chat timeout configuration must be an integer.") from exc
 
@@ -4268,7 +4891,7 @@ def put_local_coding_agent_last(
     agents: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Keep the local Ollama coding agents after all eligible cloud agents, in strict fallback order."""
-    order = ["cline-ollama-vega", "cline-ollama-qwen", "cline-ollama-coder"]
+    order = ["cline-ollama-vega", "cline-ollama-coder", "cline-ollama-qwen"]
     cloud = [a for a in agents if a.get("name") not in order]
     local = []
     for name in order:
@@ -4277,11 +4900,11 @@ def put_local_coding_agent_last(
 
 
 # Deterministic provider tier map -- lower number = higher priority.
-# Tier 1: Curated OpenRouter free routes
-# Tier 2: Approved direct free cloud providers (Groq -> Gemini -> Cohere -> Cloudflare)
-# Tier 3: GitHub Copilot (included entitlement only)
-# Tier 4: Local Ollama coding agents (Vega -> Qwen 2.5 -> Qwen Coder Backup)
-# Tier 5: Excluded / disabled (kiro, nvidia, zai, requesty, siliconflow, ling)
+# Tier 1: Curated OpenRouter free routes (Stage 1)
+# Tier 2: Approved direct free cloud providers (Stage 2 Groq -> 3 Gemini -> 4 Nvidia -> 5 Cloudflare -> 6 Z.ai -> 7 Cohere)
+# Tier 3: GitHub Copilot CLI (Stage 8)
+# Tier 4: Local Ollama coding agents (Stage 9: vega:latest -> qwen2.5-coder-backup:3b -> qwen2.5:3b)
+# Tier 5: Excluded / disabled (kiro, amazon, ling)
 _PROVIDER_TIER: dict[str, int] = {
     # Tier 1 -- OpenRouter free routes (by agent name)
     "cline-nemotron-ultra": 1,
@@ -4289,34 +4912,34 @@ _PROVIDER_TIER: dict[str, int] = {
     # Tier 2 -- Direct free cloud providers, ordered within tier by position
     "groq": 2,
     "gemini": 2,
-    "cohere": 2,
+    "nvidia": 2,
     "cloudflare": 2,
-    # Tier 3 -- GitHub Copilot (verified entitlement only)
+    "zai": 2,
+    "cohere": 2,
+    # Tier 3 -- GitHub Copilot (Stage 8)
     "github": 3,
-    # Tier 4 -- Local Ollama coding agents
+    # Tier 4 -- Local Ollama coding agents (Stage 9)
     "ollama": 4,
     # Tier 5 -- Excluded / disabled
     "kiro": 5,
     "amazon": 5,
-    "nvidia": 5,
-    "zai": 5,
-    "requesty": 5,
-    "siliconflow": 5,
 }
 
-# Within Tier 2, enforce Groq -> Gemini -> Cohere -> Cloudflare.
+# Within Tier 2, enforce Groq -> Gemini -> Nvidia -> Cloudflare -> Z.ai -> Cohere.
 _TIER2_PROVIDER_ORDER: dict[str, int] = {
     "groq": 0,
     "gemini": 1,
-    "cohere": 2,
+    "nvidia": 2,
     "cloudflare": 3,
+    "zai": 4,
+    "cohere": 5,
 }
 
-# Within Tier 4, enforce Vega -> Qwen 2.5 -> Qwen Coder Backup.
+# Within Tier 4, enforce vega:latest -> qwen2.5-coder-backup:3b -> qwen2.5:3b.
 _TIER4_AGENT_ORDER: dict[str, int] = {
     "cline-ollama-vega": 0,
-    "cline-ollama-qwen": 1,
-    "cline-ollama-coder": 2,
+    "cline-ollama-coder": 1,
+    "cline-ollama-qwen": 2,
 }
 
 
@@ -4350,7 +4973,7 @@ def _agent_provider_tier(agent: dict[str, Any]) -> tuple[int, int]:
         return (4, _TIER4_AGENT_ORDER.get(name, 99))
 
     # Tier 5: Excluded / disabled
-    if provider in {"kiro", "amazon", "nvidia", "zai", "requesty", "siliconflow"} or name == "kiro":
+    if provider in {"kiro", "amazon"} or name == "kiro":
         return (5, 0)
 
     # OpenRouter agents not matched by name above (e.g. openrouter provider)
@@ -4412,7 +5035,7 @@ def sort_agents_for_intent(
             pass
 
     def _rank(agent: dict[str, Any]) -> tuple[int, int, int, int, float, int, int]:
-        # All preference and scoring fields follow the fixed provider route key.
+        # Explicit preferred_agent takes top priority over (tier, within_tier_pos).
         tier, within_tier_pos = _agent_provider_tier(agent)
         name = agent.get("name", "")
         label = str(agent.get("label", ""))
@@ -4424,27 +5047,43 @@ def sort_agents_for_intent(
         measured_success = float(metrics.get("success_rate", 0.0)) if metrics else 0.0
         preferred_rank = preferred_names.index(name) if name in preferred_names else len(preferred_names) + 1
         preferred_text = str(preferred_agent or "").strip().casefold()
-        preference_rank = 0 if preferred_text and preferred_text in (str(name) + " " + label).casefold() else 1
+        if not preferred_text:
+            preference_rank = 2
+        elif str(name).strip().casefold() == preferred_text:
+            preference_rank = 0
+        elif preferred_text in (str(name) + " " + label).casefold():
+            preference_rank = 1
+        else:
+            preference_rank = 2
         high_tier_score = 0
-        if optimize_tier == "high":
+        tier_mode = str(optimize_tier or "standard").strip().lower()
+        if tier_mode in {"high", "max"}:
             route_text = (
                 str(name) + " " + label + " "
                 + " ".join(str(value) for value in agent.get("args", []))
             ).lower()
-            if "70b" in route_text or "llama-3.3" in route_text:
-                high_tier_score = -30
-            elif "gemini" in route_text:
-                high_tier_score = -20
-            elif "nemotron" in route_text:
-                high_tier_score = -10
-        # Capability and historical performance are only considered after the
-        # provider tier and within-tier position.
+            if tier_mode == "max":
+                if "nemotron-3-ultra" in route_text or "550b" in route_text:
+                    high_tier_score = -40
+                elif "70b" in route_text or "llama-3.3" in route_text:
+                    high_tier_score = -30
+                elif "gemini-2.5-pro" in route_text or "gemini" in route_text:
+                    high_tier_score = -20
+                elif "glm-4.7" in route_text or "command-a" in route_text:
+                    high_tier_score = -10
+            else:
+                if "70b" in route_text or "llama-3.3" in route_text:
+                    high_tier_score = -30
+                elif "gemini" in route_text:
+                    high_tier_score = -20
+                elif "nemotron" in route_text:
+                    high_tier_score = -10
         within_tier_score = -(capability_score * 10.0 + measured_success * 3.0)
         stable = 500 if str(name).startswith("cline") else 600
         return (
+            preference_rank,
             tier,
             within_tier_pos,
-            preference_rank,
             high_tier_score,
             within_tier_score,
             preferred_rank,
@@ -4582,12 +5221,22 @@ def compute_workspace_file_hashes(project: Path) -> dict[str, str]:
     return hashes
 
 
-def extract_changed_files(project: Path) -> list[dict[str, str]]:
+def extract_changed_files(project: Path, target_ctx: dict[str, Any] | None = None) -> list[dict[str, str]]:
     """Returns files modified during the orchestrator run based on true run state / SHA-256 deltas."""
+    if target_ctx is not None:
+        src = str(target_ctx.get("resolution_source", "")).lower()
+        cm = str(target_ctx.get("chat_mode", "")).lower()
+        if src in ("untitled_editor", "chat_only") or cm == "ask":
+            return []
+
     state_file = STATE_DIR / "latest.json"
     if state_file.exists():
         try:
-            st = json.loads(state_file.read_text(encoding="utf-8"))
+            st = json.loads(state_file.read_text(encoding="utf-8-sig"))
+            st_src = str(st.get("resolution_source", "")).lower()
+            st_cm = str(st.get("chat_mode", "")).lower()
+            if st_src in ("untitled_editor", "chat_only") or st_cm == "ask":
+                return []
             run_mod = st.get("run_modified_files")
             if isinstance(run_mod, list) and run_mod:
                 return [{"path": str(f), "status": "modified"} for f in run_mod]
@@ -4630,7 +5279,7 @@ def extract_changed_files(project: Path) -> list[dict[str, str]]:
         state_file = STATE_DIR / "latest.json"
         if state_file.exists():
             try:
-                st = json.loads(state_file.read_text(encoding="utf-8"))
+                st = json.loads(state_file.read_text(encoding="utf-8-sig"))
                 for att in st.get("attempts", []):
                     fv = att.get("file_verification")
                     if isinstance(fv, dict) and fv.get("path"):
@@ -4710,11 +5359,136 @@ def validate_payload(data: dict[str, Any]) -> None:
         raise OrchestratorError("Payload 'conversationHistory' field must be a list")
 
 
+def clear_safety_guard_state_if_needed() -> None:
+    """Clear a prior STOPPED_BY_SAFETY_GUARD status when a new user prompt starts."""
+    state_path = STATE_DIR / "latest.json"
+    if not state_path.exists():
+        return
+    try:
+        prev = json.loads(state_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if isinstance(prev, dict) and str(prev.get("status", "")).lower() == "stopped_by_safety_guard":
+        prev["status"] = "idle"
+        prev.pop("error", None)
+        prev.pop("active_agent", None)
+        prev.pop("active_agent_label", None)
+        prev.pop("active_attempt_number", None)
+        prev.pop("active_agent_started_at", None)
+        prev.pop("active_agent_provider", None)
+        prev.pop("active_agent_model_id", None)
+        try:
+            atomic_save_json(state_path, prev)
+        except Exception:
+            pass
+
+
+def _emit_ui_event(payload: dict[str, Any]) -> None:
+    """Emit a single-line JSON telemetry event when running in UI_MODE."""
+    if UI_MODE:
+        print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def _safe_int_token(value: Any) -> int:
+    try:
+        num = int(value)
+        return num if num > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _extract_token_usage(usage: Any, metering: Any = None) -> tuple[int, int, int] | None:
+    """Extract (prompt_tokens, completion_tokens, total_tokens) from provider usage metadata."""
+    candidates: list[dict[str, Any]] = []
+    if isinstance(usage, dict) and usage:
+        candidates.append(usage)
+    if isinstance(metering, list):
+        for entry in metering:
+            if isinstance(entry, dict) and entry.get("kind") == "usage":
+                candidates.append(entry)
+    for meta in candidates:
+        prompt_tok = 0
+        completion_tok = 0
+        total_tok = 0
+        # OpenAI / OpenRouter / Groq / NVIDIA / Cloudflare / Z.ai
+        prompt_tok = prompt_tok or _safe_int_token(meta.get("prompt_tokens"))
+        completion_tok = completion_tok or _safe_int_token(meta.get("completion_tokens"))
+        total_tok = total_tok or _safe_int_token(meta.get("total_tokens"))
+        # Gemini (usageMetadata)
+        prompt_tok = prompt_tok or _safe_int_token(meta.get("promptTokenCount"))
+        completion_tok = completion_tok or _safe_int_token(meta.get("candidatesTokenCount"))
+        total_tok = total_tok or _safe_int_token(meta.get("totalTokenCount"))
+        # Cohere nested dicts or top-level input_tokens/output_tokens
+        tokens_sub = meta.get("tokens") if isinstance(meta.get("tokens"), dict) else {}
+        billed_sub = meta.get("billed_units") if isinstance(meta.get("billed_units"), dict) else {}
+        prompt_tok = prompt_tok or _safe_int_token(tokens_sub.get("input_tokens"))
+        completion_tok = completion_tok or _safe_int_token(tokens_sub.get("output_tokens"))
+        prompt_tok = prompt_tok or _safe_int_token(billed_sub.get("input_tokens"))
+        completion_tok = completion_tok or _safe_int_token(billed_sub.get("output_tokens"))
+        prompt_tok = prompt_tok or _safe_int_token(meta.get("input_tokens"))
+        completion_tok = completion_tok or _safe_int_token(meta.get("output_tokens"))
+        # Ollama
+        prompt_tok = prompt_tok or _safe_int_token(meta.get("prompt_eval_count"))
+        completion_tok = completion_tok or _safe_int_token(meta.get("eval_count"))
+        if total_tok == 0 and (prompt_tok > 0 or completion_tok > 0):
+            total_tok = prompt_tok + completion_tok
+        if prompt_tok > 0 or completion_tok > 0 or total_tok > 0:
+            return (prompt_tok, completion_tok, total_tok)
+    return None
+
+
+def _format_concise_provider_reason(
+    status_code: int | None,
+    error_category: str | None,
+    error_summary: Any,
+    fallback: str = "",
+) -> str:
+    """Produce a concise, single-line, secret-redacted error/failover reason."""
+    raw = str(error_summary or "").strip() or str(fallback or "").strip() or str(error_category or "").strip()
+    raw = redacted_error(raw)
+    raw = re.sub(r"^\[PROVIDER_ERROR[^\]]*\]\s*", "", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\s+", " ", raw).strip()
+    if len(raw) > 160:
+        raw = raw[:157].rstrip() + "..."
+    if isinstance(status_code, int) and status_code > 0:
+        code_str = str(status_code)
+        if not raw:
+            return f"HTTP {code_str}"
+        if f"HTTP {code_str}" not in raw and f" {code_str}" not in raw and not raw.startswith(code_str):
+            combined = f"HTTP {code_str}: {raw}"
+            return combined[:160]
+    return raw or "Provider error"
+
+
+def _find_next_eligible_agent(
+    agents: list[dict[str, Any]],
+    current_idx: int,
+    attempted_names: set[str],
+    exhausted_provider_pools: set[str],
+) -> dict[str, Any] | None:
+    """Return the next eligible agent in the cascade after current_idx, if any."""
+    for cand in agents[current_idx + 1:]:
+        cand_name = str(cand.get("name", ""))
+        if cand_name in attempted_names:
+            continue
+        pool = provider_pool_key(cand)
+        if pool and pool in exhausted_provider_pools:
+            continue
+        return cand
+    return None
+
+
 def run(args: argparse.Namespace) -> int:
     global UI_MODE, AUTOPILOT_MODE, GLOBAL_AUTO_APPROVE
     payload = load_payload(args)
     if payload:
         validate_payload(payload)
+    if (
+        not getattr(args, "resume", False)
+        and not getattr(args, "check", False)
+        and not getattr(args, "self_test", False)
+    ):
+        clear_safety_guard_state_if_needed()
 
     auto_approve = bool(
         getattr(args, "auto_approve", False)
@@ -4900,7 +5674,7 @@ def run(args: argparse.Namespace) -> int:
         if not state_path.exists():
             raise OrchestratorError(f"No saved run to resume: {state_path}")
         try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state = json.loads(state_path.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             raise OrchestratorError(f"Could not read saved state: {exc}") from exc
         if state.get("status") == "completed":
@@ -5060,6 +5834,9 @@ def run(args: argparse.Namespace) -> int:
     else:
         state["task_profile"] = {"category": classify_task_intent(task), "complexity": "unknown", "complexity_score": 0}
     state.setdefault("editor_buffer_sent_to_agents", [])
+    if target_ctx:
+        state["resolution_source"] = target_ctx.get("resolution_source")
+        state["chat_mode"] = target_ctx.get("chat_mode")
     save_state(state)
 
     task_intent = str(state.get("task_profile", {}).get("category") or classify_task_intent(task))
@@ -5169,10 +5946,16 @@ def run(args: argparse.Namespace) -> int:
             if not UI_MODE:
                 print(f"\nSkipping {name}: already attempted in saved run.")
             continue
-        if cooldown_manager and enable_circuit_breaker:
-            is_cool, remaining, cool_reason = cooldown_manager.is_in_cooldown(name, provider)
-            if is_cool:
+        quota_group = None
+        spec = provider_policy.PROVIDERS.get(provider.lower())
+        quota_group = spec.quota_group if spec else None
+        if circuit_store is not None and enable_circuit_breaker:
+            circuit_open, remaining, circuit_reason, _circuit_detail = circuit_store.remaining_seconds(
+                provider, model_id, quota_group
+            )
+            if circuit_open:
                 now = now_iso()
+                reason_display = f"{circuit_reason} ({int(remaining)}s remaining)"
                 state["attempts"].append({
                     "agent": name,
                     "label": agent.get("label", name),
@@ -5182,34 +5965,12 @@ def run(args: argparse.Namespace) -> int:
                     "started_at": now,
                     "finished_at": now,
                     "outcome": "skipped_circuit_open",
-                    "circuit_reason": f"{cool_reason} ({int(remaining)}s remaining)",
+                    "circuit_reason": reason_display,
                     "response": "",
                 })
                 save_state(state)
                 if not UI_MODE:
-                    print(f"\nSkipping {name}: smart quota cooldown active ({cool_reason}, {int(remaining)}s remaining).")
-                continue
-        quota_group = None
-        spec = provider_policy.PROVIDERS.get(provider.lower())
-        quota_group = spec.quota_group if spec else None
-        if circuit_store is not None:
-            circuit_open, circuit_reason = circuit_store.is_open(provider, model_id, quota_group)
-            if circuit_open:
-                now = now_iso()
-                state["attempts"].append({
-                    "agent": name,
-                    "label": agent.get("label", name),
-                    "provider": provider,
-                    "model_id": model_id,
-                    "started_at": now,
-                    "finished_at": now,
-                    "outcome": "skipped_circuit_open",
-                    "circuit_reason": circuit_reason,
-                    "response": "",
-                })
-                save_state(state)
-                if not UI_MODE:
-                    print(f"\nSkipping {name}: provider cooldown is open ({circuit_reason}).")
+                    print(f"\nSkipping {name}: provider cooldown is open ({reason_display}).")
                 continue
         pool = provider_pool_key(agent)
         if pool and pool in exhausted_provider_pools:
@@ -5311,6 +6072,7 @@ def run(args: argparse.Namespace) -> int:
             target_file=target_file,
             is_untitled=is_untitled,
             resolution_source=resolution_source,
+            handoff_checkpoint=state.get("handoff_checkpoint"),
         )
         if is_local_model_route(name, provider, agent):
             prompt = apply_context_window_guard(
@@ -5355,6 +6117,13 @@ def run(args: argparse.Namespace) -> int:
                         "type": "agent_progress",
                         "summary": f"🔄 Routing task to **{agent.get('label', name)}** (`{provider}/{model_id}`)..."
                     }, ensure_ascii=False), flush=True)
+                    _emit_ui_event({
+                        "type": "active_model",
+                        "agent": name,
+                        "label": agent.get("label", name),
+                        "provider": provider,
+                        "model": model_id,
+                    })
                 else:
                     print(f"\n===== TRYING {agent.get('label', name)} =====")
                 state["active_agent"] = name
@@ -5456,9 +6225,10 @@ def run(args: argparse.Namespace) -> int:
                     cline_result: dict[str, Any] | None = None
                     cline_primary_err: Exception | None = None
                     bridge_script = APP_DIR / "acp_provider_bridge.py"
+                    bridge_provider = (canonical.policy_provider or canonical.provider or "").strip().lower()
                     direct_bridge_in_proxy = (
                         (os.environ.get("ORCHESTRATOR_PROXY_MODE") == "1" or auto_approve)
-                        and canonical.provider in {"openrouter", "groq", "gemini", "cohere", "cloudflare"}
+                        and bridge_provider in {"openrouter", "groq", "gemini", "nvidia", "cloudflare", "zai", "cohere"}
                         and bridge_script.is_file()
                         and not is_evaluation_run
                     )
@@ -5515,8 +6285,11 @@ def run(args: argparse.Namespace) -> int:
                         except (OrchestratorError, OSError, subprocess.SubprocessError, BrokenPipeError, EOFError) as exc:
                             cline_primary_err = exc
 
+                    cline_cloud_bridge_provider = (
+                        cline_cloud_canonical.policy_provider or cline_cloud_canonical.provider or ""
+                    ).strip().lower()
                     can_bridge_retry = (
-                        cline_cloud_canonical.provider in {"openrouter", "groq", "gemini", "cohere"}
+                        cline_cloud_bridge_provider in {"openrouter", "groq", "gemini", "nvidia", "cloudflare", "zai", "cohere"}
                         and bridge_script.is_file()
                         and not is_evaluation_run
                     )
@@ -5534,13 +6307,13 @@ def run(args: argparse.Namespace) -> int:
                     if can_bridge_retry and needs_bridge_retry:
                         if not UI_MODE and not direct_bridge_in_proxy:
                             print(
-                                f"\n[BRIDGE RETRY] Retrying {name} ({cline_cloud_canonical.provider}/{cline_cloud_canonical.model}) via acp_provider_bridge.py..."
+                                f"\n[BRIDGE RETRY] Retrying {name} ({cline_cloud_bridge_provider}/{cline_cloud_canonical.model}) via acp_provider_bridge.py..."
                             )
                         bridge_cmd = [
                             sys.executable,
                             str(bridge_script),
                             "--provider",
-                            cline_cloud_canonical.provider,
+                            cline_cloud_bridge_provider,
                             "--model",
                             cline_cloud_canonical.model,
                         ]
@@ -5556,18 +6329,32 @@ def run(args: argparse.Namespace) -> int:
                             "PYTHONIOENCODING": "utf-8",
                             "PYTHONUTF8": "1",
                         }
-                        for env_k in ("GEMINI_API_KEY", "COHERE_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "ORCHESTRATOR_AUTO_APPROVE"):
-                            if os.environ.get(env_k):
-                                bridge_env[env_k] = os.environ[env_k]
+                        for env_k in (
+                            "GEMINI_API_KEY",
+                            "COHERE_API_KEY",
+                            "GROQ_API_KEY",
+                            "OPENROUTER_API_KEY",
+                            "NVIDIA_API_KEY",
+                            "CLOUDFLARE_API_TOKEN",
+                            "CLOUDFLARE_API_KEY",
+                            "CLOUDFLARE_ACCOUNT_ID",
+                            "ZAI_API_KEY",
+                            "GLM_API_KEY",
+                            "ORCHESTRATOR_AUTO_APPROVE",
+                            "ORCHESTRATOR_STAGED_REVIEW",
+                        ):
+                            val_k = os.environ.get(env_k)
+                            if val_k:
+                                bridge_env[env_k] = str(val_k).replace("\r", "").strip().strip('"').strip("'").strip()
                         if auto_approve:
                             bridge_env["ORCHESTRATOR_AUTO_APPROVE"] = "1"
                         client = ACPProcess(
                             bridge_cmd,
                             project,
-                            timeout=min(agent_timeout, 180),
+                            timeout=min(agent_timeout, 90),
                             env=bridge_env,
                             model=cline_cloud_canonical.model,
-                            provider=cline_cloud_canonical.provider,
+                            provider=cline_cloud_bridge_provider,
                             explicit_destination=external_destination,
                             require_permission_callback=True,
                             auto_approve=auto_approve,
@@ -5592,9 +6379,17 @@ def run(args: argparse.Namespace) -> int:
                 if name not in sent_agents:
                     sent_agents.append(name)
                     state["editor_buffer_sent_to_agents"] = sent_agents
-            if UI_MODE and not getattr(client, "text_chunks", None) and result.get("text"):
-                print(result.get("text"), flush=True)
-            attempt["response"] = redacted_error(result.get("text", ""))
+            raw_res_text = result.get("text", "")
+            try:
+                import acp_provider_bridge
+                if hasattr(acp_provider_bridge, "clean_chat_response_text"):
+                    raw_res_text = acp_provider_bridge.clean_chat_response_text(raw_res_text) or raw_res_text
+            except Exception:
+                pass
+            if UI_MODE and not getattr(client, "text_chunks", None) and raw_res_text:
+                print(raw_res_text, flush=True)
+            attempt["response"] = redacted_error(raw_res_text)
+            attempt["staged_files"] = list(result.get("staged_files") or [])
             attempt["model_request_sent"] = bool(result.get("model_request_sent", True))
             attempt["agent_request_completed"] = bool(
                 result.get("agent_request_completed", bool(result.get("stop_reason") or result.get("result")))
@@ -5605,7 +6400,25 @@ def run(args: argparse.Namespace) -> int:
             attempt["acp_result"] = result.get("result", {})
             attempt["session_id"] = result.get("session_id")
             attempt["stop_reason"] = result.get("stop_reason")
+            attempt["finish_reason"] = result.get("finish_reason")
+            attempt["error_category"] = result.get("error_category")
+            attempt["error_summary"] = redacted_error(str(result.get("error_summary") or ""))[:400] if result.get("error_summary") else None
+            attempt["status_code"] = result.get("status_code")
+            attempt["retry_after"] = result.get("retry_after")
             attempt["provider_usage_metadata"] = result.get("metering", [])
+            if UI_MODE:
+                tok = _extract_token_usage(result.get("usage"), result.get("metering"))
+                if tok is not None:
+                    p_tok, c_tok, t_tok = tok
+                    _emit_ui_event({
+                        "type": "token_usage",
+                        "agent": name,
+                        "provider": provider,
+                        "model": model_id,
+                        "prompt_tokens": p_tok,
+                        "completion_tokens": c_tok,
+                        "total_tokens": t_tok,
+                    })
             attempt["protocol_events"] = result.get("protocol_events") or []
             existing_perms = list(attempt.get("permission_events", []))
             for p in (result.get("permission_events") or []):
@@ -5755,7 +6568,14 @@ def run(args: argparse.Namespace) -> int:
                     print("\nStopped because you denied a tool permission. No other agent will be used to bypass that decision.")
                 return 2
 
-            outcome, classification_error = classify_agent_response(response, result.get("stop_reason"), result.get("stderr", []))
+            outcome, classification_error = classify_agent_response(
+                response,
+                result.get("stop_reason"),
+                result.get("stderr", []),
+                finish_reason=result.get("finish_reason"),
+                error_category=result.get("error_category"),
+                status_code=result.get("status_code"),
+            )
             if outcome == "needs_user" and classification_error == "Agent response contains no substantive explanation alongside completion marker":
                 if attempt.get("tool_use_observed") or attempt.get("tool_protocol_completion_reported"):
                     outcome = "complete"
@@ -5797,6 +6617,7 @@ def run(args: argparse.Namespace) -> int:
                     outcome = "needs_user"
                     classification_error = "Completion status lacked process, request, and response evidence."
             file_verification = None
+            staged_files = list(attempt.get("staged_files") or [])
             if (
                 outcome == "complete"
                 and target_file
@@ -5807,6 +6628,16 @@ def run(args: argparse.Namespace) -> int:
                     target_file,
                     state.get("target_file_baseline"),
                 )
+                if not file_verification.get("verified") and staged_files:
+                    # Changes were staged in-memory for user Accept/Reject review
+                    target_name = Path(target_file).name.lower()
+                    if any(Path(sf).name.lower() == target_name for sf in staged_files):
+                        file_verification = {
+                            **file_verification,
+                            "verified": True,
+                            "staged": True,
+                            "detail": "File changes staged for user review.",
+                        }
                 attempt["file_verification"] = file_verification
                 attempt["file_editing_verified"] = bool(file_verification.get("verified"))
                 target_ctx["file_verification"] = file_verification
@@ -5913,8 +6744,9 @@ def run(args: argparse.Namespace) -> int:
                     file_verification["syntax_valid"] = True
                     file_verification["syntax_error"] = ""
 
-            # Enforce safe failover: if workspace changed, inspection is uncertain,
-            # or a tool action was approved once before failure, pause for user review!
+            # Record provider diagnostics, pool exhaustion, and CircuitBreakerStore
+            # BEFORE overwriting outcome = "handoff" when partial workspace edits exist.
+            circuit_recorded = False
             if outcome in {"provider_failure", "failed", "handoff"}:
                 had_tool_approval = (
                     attempt.get("has_approved_tool_action", False)
@@ -5923,104 +6755,89 @@ def run(args: argparse.Namespace) -> int:
                         for p in attempt.get("permission_events", [])
                     )
                 )
-                if has_workspace_changes or is_uncertain or had_tool_approval:
-                    prior_outcome = outcome
-                    if auto_approve or enable_midstream_relay:
-                        outcome = "handoff"
-                        partial_out = (response or "").strip()
-                        if not partial_out and attempt.get("stderr"):
-                            partial_out = "\n".join(attempt.get("stderr", []))[-2000:]
-                        if len(partial_out) > 4000:
-                            partial_out = partial_out[-4000:]
-
-                        handoff_context = (
-                            "======================================================================\n"
-                            "[HANDOFF_CONTEXT: PARTIAL WORK COMPLETED BY PREVIOUS AGENT]\n"
-                            f"Previous Agent: {name} ({prior_outcome})\n"
-                            f"Reason: Stopped mid-task (partial workspace modifications: {change_desc}).\n\n"
-                            f"Partial Output / Reasoning:\n{partial_out}\n\n"
-                            f"Workspace Snapshot / Current Diff:\n{change_desc}\n\n"
-                            "INSTRUCTIONS FOR CONTINUATION AGENT:\n"
-                            "1. Inspect the existing file(s) and do NOT discard or rewrite them from scratch.\n"
-                            "2. Continue seamlessly from where the previous agent stopped and complete remaining requirements.\n"
-                            "3. Verify the final code works and end your response with ORCHESTRATOR_STATUS: COMPLETE.\n"
-                            "======================================================================\n"
-                        )
-                        handoff_note = handoff_context
-                        attempt["outcome"] = "handoff"
-                        attempt["error"] = f"Relaying to next agent after partial workspace modifications: {change_desc}"
-                        if not UI_MODE:
-                            print(f"\n[MID-TASK RELAY] Agent {name} stopped with partial modifications ({change_desc}). Passing HANDOFF_CONTEXT to next agent.")
-                    else:
-                        outcome = "needs_user"
-                        reason_detail = change_desc
-                        if had_tool_approval and not has_workspace_changes:
-                            reason_detail = "tool action was approved; potential side-effect cannot be ruled out"
-                        classification_error = (
-                            f"Partial workspace modifications detected during {prior_outcome} attempt ({reason_detail}). "
-                            "Automatic failover paused for user review to prevent conflicting edits. No files were reverted."
-                        )
-                        attempt["outcome"] = outcome
-                        attempt["error"] = classification_error
-
-            if outcome == "provider_failure":
-                diagnostic_text = "\n".join([
-                    response or "",
-                    classification_error or "",
-                    "\n".join(result.get("stderr", [])),
-                ])
-                attempt["provider_diagnostic"] = redacted_error(diagnostic_text)[-4000:]
-                pool = provider_pool_key(agent)
-                if pool and is_shared_provider_pool_failure(diagnostic_text):
-                    exhausted_provider_pools.add(pool)
-                    state["exhausted_provider_pools"] = sorted(exhausted_provider_pools)
-                    attempt["provider_pool"] = pool
-                    attempt["provider_pool_exhausted"] = True
-                    if not UI_MODE:
-                        print(
-                            f"\nShared quota exhausted for provider pool {pool!r}; "
-                            "remaining routes in this pool will be skipped."
-                        )
-                else:
-                    if not UI_MODE:
-                        print(
-                            f"\nProvider/model failure detected for {name}; "
-                            "capturing state before trying the next eligible route."
-                        )
-                handoff_note = build_handoff_briefing(
-                    name, "provider/quota failure; inspect saved history and preserve prior work"
+                outcome, classification_error, checkpoint_note, circuit_recorded = record_attempt_failure_and_checkpoint(
+                    state=state,
+                    attempt=attempt,
+                    agent=agent,
+                    result=result,
+                    outcome=outcome,
+                    classification_error=classification_error,
+                    has_workspace_changes=has_workspace_changes,
+                    change_desc=change_desc,
+                    is_uncertain=is_uncertain,
+                    had_tool_approval=had_tool_approval,
+                    staged_files=staged_files,
+                    auto_approve=auto_approve,
+                    enable_midstream_relay=enable_midstream_relay,
+                    enable_circuit_breaker=enable_circuit_breaker,
+                    circuit_store=circuit_store,
+                    exhausted_provider_pools=exhausted_provider_pools,
+                    quota_group=quota_group,
+                    attempt_baseline_workspace=attempt_baseline_workspace,
+                    post_attempt_workspace=post_attempt_workspace,
+                    target_file=target_file,
+                    ui_mode=UI_MODE,
                 )
-            elif outcome == "failed":
+                if checkpoint_note:
+                    handoff_note = checkpoint_note
+
+            if outcome == "failed":
                 event_kinds = sorted({str(event.get("kind", "unknown")) for event in result.get("protocol_events", [])})
                 suffix = f"; updates={', '.join(event_kinds)}" if event_kinds else ""
                 if not UI_MODE:
                     print(f"\n{name} ended without assistant text (stopReason={result.get('stop_reason')}{suffix}). Capturing diagnostics and trying next eligible agent.")
-                handoff_note = build_handoff_briefing(agent.get("name", "previous_agent"), "encountered error or rate limit")
             elif outcome == "needs_user":
                 if not UI_MODE:
                     print("\nAgent did not clearly mark the task complete. Safely stopping for user review.")
             elif outcome == "handoff":
                 if not UI_MODE:
-                    print(f"\n{name} requested handoff; capturing state before next agent.")
-                if "[HANDOFF_CONTEXT:" not in (handoff_note or ""):
-                    partial_out = (response or "").strip()
-                    if len(partial_out) > 4000:
-                        partial_out = partial_out[-4000:]
-                    briefing = build_handoff_briefing(agent.get("name", "previous_agent"), "requested handoff")
-                    if partial_out:
-                        handoff_note = (
-                            f"[HANDOFF_CONTEXT: PARTIAL OUTPUT FROM {name}]\n"
-                            f"{briefing}\n\n"
-                            f"Partial Response Excerpt:\n{partial_out}"
-                        )
-                    else:
-                        handoff_note = briefing
+                    print(f"\n{name} requested handoff; capturing structured checkpoint before next agent.")
             if outcome in {"provider_failure", "failed", "handoff"}:
                 if UI_MODE:
                     print(json.dumps({
                         "type": "agent_progress",
                         "summary": f"⚡ `{name}` handed off ({outcome}) — switching to next agent in cascade..."
                     }, ensure_ascii=False), flush=True)
+                    concise_reason = _format_concise_provider_reason(
+                        attempt.get("status_code"),
+                        attempt.get("error_category"),
+                        attempt.get("error_summary"),
+                        str(classification_error or outcome),
+                    )
+                    if (
+                        outcome in {"provider_failure", "failed"}
+                        or attempt.get("status_code")
+                        or attempt.get("error_summary")
+                    ):
+                        _emit_ui_event({
+                            "type": "provider_error",
+                            "agent": name,
+                            "provider": provider,
+                            "model": model_id,
+                            "status_code": attempt.get("status_code"),
+                            "category": attempt.get("error_category") or outcome,
+                            "reason": concise_reason,
+                        })
+                    next_ag = _find_next_eligible_agent(
+                        agents,
+                        current_idx,
+                        attempted_names | {name},
+                        exhausted_provider_pools,
+                    )
+                    if next_ag is not None:
+                        next_provider, next_model_id, _ = get_agent_route_identity(next_ag)
+                        _emit_ui_event({
+                            "type": "failover_event",
+                            "from_agent": name,
+                            "from_provider": provider,
+                            "from_model": model_id,
+                            "to_agent": str(next_ag.get("name", "")),
+                            "to_provider": next_provider,
+                            "to_model": next_model_id,
+                            "to_label": str(next_ag.get("label", next_ag.get("name", ""))),
+                            "status_code": attempt.get("status_code"),
+                            "reason": concise_reason,
+                        })
                 record_event(
                     state,
                     "agent_handoff_started",
@@ -6031,8 +6848,10 @@ def run(args: argparse.Namespace) -> int:
                     sanitized_reason=classification_error or "Agent requested a handoff.",
                     handoff_info={
                         "previous_outcome": outcome,
+                        "original_outcome": attempt.get("original_outcome", outcome),
                         "context_preserved": True,
                         "previous_response_captured": bool(response),
+                        "checkpoint_saved": bool(state.get("handoff_checkpoint")),
                     },
                 )
             attempt["finished_at"] = now_iso()
@@ -6044,10 +6863,10 @@ def run(args: argparse.Namespace) -> int:
                 attempt["duration_seconds"] = None
             attempt["post_task_git_snapshot"] = git_snapshot(project)
             state["attempts"].append(attempt)
-            if circuit_store is not None:
+            if circuit_store is not None and enable_circuit_breaker:
                 if outcome == "complete":
                     circuit_store.record_success(provider, model_id, quota_group)
-                elif outcome in {"failed", "provider_failure"}:
+                elif outcome in {"failed", "provider_failure"} and not circuit_recorded:
                     circuit_failure = circuit_store.record_failure(
                         provider,
                         model_id,
@@ -6055,25 +6874,6 @@ def run(args: argparse.Namespace) -> int:
                         quota_group,
                     )
                     attempt["circuit_breaker"] = circuit_failure
-            if outcome == "complete":
-                if cooldown_manager:
-                    cooldown_manager.clear_cooldown(name, provider)
-            elif outcome in {"failed", "provider_failure", "handoff"}:
-                if cooldown_manager and enable_circuit_breaker:
-                    raw_stderr = attempt.get("stderr")
-                    stderr_text = "\n".join(raw_stderr) if isinstance(raw_stderr, list) else str(raw_stderr or "")
-                    diag_text = "\n".join(filter(None, [
-                        attempt.get("provider_diagnostic"),
-                        attempt.get("error"),
-                        attempt.get("response"),
-                        stderr_text,
-                    ]))
-                    cooldown_manager.record_failure(
-                        name,
-                        provider,
-                        diag_text,
-                        default_cooldown_seconds=default_cooldown_seconds,
-                    )
             # Clear active_agent now that this attempt is finished
             state.pop("active_agent", None)
             state.pop("active_agent_label", None)
@@ -6119,7 +6919,7 @@ def run(args: argparse.Namespace) -> int:
                     else:
                         print(f"\n{verified_summary}")
                 if UI_MODE:
-                    changed = extract_changed_files(project)
+                    changed = extract_changed_files(project, target_ctx)
                     print(json.dumps({"type": "files_changed", "files": changed}), flush=True)
                 if not UI_MODE:
                     if is_evaluation_run:
@@ -6141,7 +6941,7 @@ def run(args: argparse.Namespace) -> int:
                     else:
                         print(f"\n{destination_summary}")
                 if UI_MODE:
-                    changed = extract_changed_files(project)
+                    changed = extract_changed_files(project, target_ctx)
                     if changed:
                         print(json.dumps({"type": "files_changed", "files": changed}), flush=True)
                 if not UI_MODE:
@@ -6234,22 +7034,69 @@ def run(args: argparse.Namespace) -> int:
                 if had_exc_tool_approval and not has_exc_changes:
                     reason_detail = "tool action was approved; potential side-effect cannot be ruled out"
                 if is_auto_run_exc and cross_agent_fallback_permitted and not is_evaluation_run:
-                    attempt["outcome"] = "failed"
+                    attempt["original_outcome"] = "failed"
+                    attempt["outcome"] = "handoff"
                     attempt["error"] = redacted_error(
                         f"{exc}\nPartial modifications detected ({reason_detail}); failing over to next cascade agent."
                     )
+                    if circuit_store is not None and enable_circuit_breaker and attempt.get("agent_process_started"):
+                        attempt["circuit_breaker"] = circuit_store.record_failure(
+                            provider, model_id, str(exc), quota_group
+                        )
+                    checkpoint = build_handoff_checkpoint(
+                        goal=str(state.get("original_task") or state.get("task") or ""),
+                        previous_agent=name,
+                        previous_outcome="failed",
+                        last_failure_reason=redacted_error(str(exc)),
+                        response=str(attempt.get("response") or ""),
+                        staged_files=list(attempt.get("staged_files") or []),
+                        baseline_ws=attempt_baseline_workspace,
+                        post_ws=post_exc_workspace,
+                        prior_checkpoint=state.get("handoff_checkpoint"),
+                        target_file=target_file,
+                        change_desc=reason_detail,
+                    )
+                    state["handoff_checkpoint"] = checkpoint
+                    handoff_note = format_handoff_checkpoint_for_prompt(checkpoint)
                     attempt["finished_at"] = now_iso()
                     attempt["post_task_git_snapshot"] = git_snapshot(project)
                     state["attempts"].append(attempt)
                     save_state(state)
-                    handoff_note = build_handoff_briefing(
-                        name, f"interrupted with workspace changes ({reason_detail}); preserve partial edits and finish remaining work"
-                    )
                     if UI_MODE:
                         print(json.dumps({
                             "type": "agent_progress",
                             "summary": f"⚡ `{name}` handed off — switching to next agent in cascade..."
                         }, ensure_ascii=False), flush=True)
+                        exc_reason = _format_concise_provider_reason(None, "exception", attempt.get("error") or str(exc))
+                        _emit_ui_event({
+                            "type": "provider_error",
+                            "agent": name,
+                            "provider": provider,
+                            "model": model_id,
+                            "status_code": None,
+                            "category": "exception",
+                            "reason": exc_reason,
+                        })
+                        next_ag = _find_next_eligible_agent(
+                            agents,
+                            current_idx,
+                            attempted_names | {name},
+                            exhausted_provider_pools,
+                        )
+                        if next_ag is not None:
+                            next_provider, next_model_id, _ = get_agent_route_identity(next_ag)
+                            _emit_ui_event({
+                                "type": "failover_event",
+                                "from_agent": name,
+                                "from_provider": provider,
+                                "from_model": model_id,
+                                "to_agent": str(next_ag.get("name", "")),
+                                "to_provider": next_provider,
+                                "to_model": next_model_id,
+                                "to_label": str(next_ag.get("label", next_ag.get("name", ""))),
+                                "status_code": None,
+                                "reason": exc_reason,
+                            })
                     continue
                 attempt["outcome"] = "needs_user"
                 attempt["error"] = redacted_error(
@@ -6347,6 +7194,36 @@ def run(args: argparse.Namespace) -> int:
                     "type": "agent_progress",
                     "summary": f"⚡ `{name}` handed off — switching to next agent in cascade..."
                 }, ensure_ascii=False), flush=True)
+                exc_reason = _format_concise_provider_reason(None, "exception", attempt.get("error") or str(exc))
+                _emit_ui_event({
+                    "type": "provider_error",
+                    "agent": name,
+                    "provider": provider,
+                    "model": model_id,
+                    "status_code": None,
+                    "category": "exception",
+                    "reason": exc_reason,
+                })
+                next_ag = _find_next_eligible_agent(
+                    agents,
+                    current_idx,
+                    attempted_names | {name},
+                    exhausted_provider_pools,
+                )
+                if next_ag is not None:
+                    next_provider, next_model_id, _ = get_agent_route_identity(next_ag)
+                    _emit_ui_event({
+                        "type": "failover_event",
+                        "from_agent": name,
+                        "from_provider": provider,
+                        "from_model": model_id,
+                        "to_agent": str(next_ag.get("name", "")),
+                        "to_provider": next_provider,
+                        "to_model": next_model_id,
+                        "to_label": str(next_ag.get("label", next_ag.get("name", ""))),
+                        "status_code": None,
+                        "reason": exc_reason,
+                    })
             else:
                 print(f"\nAgent {name} failed: {attempt['error']}\nSaving state and attempting next eligible agent.")
             continue
@@ -6355,7 +7232,7 @@ def run(args: argparse.Namespace) -> int:
     state["status"] = "all_agents_failed_or_handed_off"
     save_state(state)
     if UI_MODE:
-        changed = extract_changed_files(project)
+        changed = extract_changed_files(project, target_ctx)
         if changed:
             print(json.dumps({"type": "files_changed", "files": changed}), flush=True)
     if is_evaluation_run:
@@ -6471,11 +7348,13 @@ def main() -> int:
     parser.add_argument("--evaluate-provider", choices=["nvidia"], help="Run a dedicated evaluation for the specified provider (must be combined with --agent and --project)")
     parser.add_argument("--resume", action="store_true", help="Resume state/latest.json and skip agents already attempted")
     parser.add_argument("--confirm", action="store_true", help="Explicitly confirm start/resume without an interactive APPLY prompt; does not auto-approve agent tool permissions")
-    parser.add_argument("--auto-approve", "--yes", action="store_true", dest="auto_approve", help="Execute 100% unattended with auto-approval for safe file edits and tasks")
+    parser.add_argument("--auto-approve", "--yes", action="store_true", dest="auto_approve", help="Execute 100%% unattended with auto-approval for safe file edits and tasks")
     parser.add_argument("--ui-mode", action="store_true", help="Clean UI mode for VS Code extension; suppresses terminal noise and outputs clean AI response and tool requests")
     parser.add_argument("--check", action="store_true", help="Read-only preflight; do not launch AI agents")
     parser.add_argument("--self-test", action="store_true", help="Network-free local self-test")
     parser.add_argument("--status", action="store_true", help="Display complete agent health, IDE host diagnostics, and attempt timeline")
+    parser.add_argument("--test-all-models", action="store_true", help="Probe all 9 cascade stages in order and print status table")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output for --test-all-models")
     args, unknown = parser.parse_known_args()
     if unknown:
         safe_unknown = [
@@ -6484,6 +7363,18 @@ def main() -> int:
         ]
         if not getattr(args, "ui_mode", False):
             print(f"[DIAGNOSTIC] Unrecognized CLI arguments (ignored): {safe_unknown}", file=sys.stderr)
+    if getattr(args, "test_all_models", False):
+        try:
+            import acp_provider_bridge
+            rows = acp_provider_bridge.test_all_models()
+            if getattr(args, "json", False):
+                print(json.dumps({"stages": rows}, indent=2, ensure_ascii=False))
+            else:
+                print(acp_provider_bridge.format_test_all_models_table(rows))
+        except Exception as exc:
+            print(f"Error testing all models: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if getattr(args, "status", False):
         try:
             import agent_health
@@ -6499,6 +7390,17 @@ def main() -> int:
             return run(args)
     except (OrchestratorError, OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        try:
+            state_path = STATE_DIR / "latest.json"
+            if state_path.exists():
+                st = json.loads(state_path.read_text(encoding="utf-8-sig"))
+                if st.get("status") == "running" and st.get("pid") == os.getpid():
+                    st["status"] = "failed"
+                    st["finished_at"] = now_iso()
+                    st["error"] = str(exc)
+                    atomic_save_json(state_path, st)
+        except Exception:
+            pass
         return 1
 
 

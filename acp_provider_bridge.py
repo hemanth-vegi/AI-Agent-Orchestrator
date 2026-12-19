@@ -1,0 +1,3377 @@
+#!/usr/bin/env python3
+"""Unified ACP Provider Bridge for AI Agent Orchestrator.
+
+Provides a full, standard ACP (Agent Client Protocol) stdio interface
+for Google Gemini, Cohere, Groq, OpenRouter, Cloudflare, and Ollama.
+Eliminates broken npm/Cline credit dependencies and connects directly
+to the user's verified zero-cost API credentials.
+Provides an autonomous multi-turn tool execution loop (up to 8 turns)
+supporting file reads, directory inspection, safe atomic writes, surgical
+diff patching, and self-healing Python syntax verification.
+"""
+from __future__ import annotations
+
+import argparse
+import atexit
+from dataclasses import dataclass, field
+import email.utils
+import hashlib
+import http.client
+import json
+import os
+import queue
+import random
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+BRIDGE_DIR = Path(__file__).resolve().parent
+if str(BRIDGE_DIR) not in sys.path:
+    sys.path.insert(0, str(BRIDGE_DIR))
+
+import orchestrator_runtime
+from provider_policy import APPROVED_FREE_MODELS, PROVIDERS, authorize_model_request
+
+try:
+    from diff_engine import apply_patch, apply_edit_block
+except ImportError:
+    apply_patch = None  # type: ignore
+    apply_edit_block = None  # type: ignore
+
+try:
+    import validator
+except ImportError:
+    validator = None  # type: ignore
+
+try:
+    from ollama_coding_agent import (
+        validate_safe_path,
+        safe_read_file,
+        safe_list_directory,
+        safe_write_file,
+        safe_replace_file_content,
+    )
+except ImportError:
+    def validate_safe_path(cwd: Path, rel_path: str, explicit_destination: Optional[Path] = None) -> Tuple[bool, str, Optional[Path]]:  # type: ignore
+        if not rel_path or not str(rel_path).strip():
+            return False, "Target path is empty", None
+        clean_path = str(rel_path).strip().strip("\"'")
+        try:
+            cand = Path(clean_path).expanduser()
+            if not cand.is_absolute():
+                cand = (cwd / cand).resolve(strict=False)
+            else:
+                cand = cand.resolve(strict=False)
+        except Exception as exc:
+            return False, f"Invalid path syntax: {exc}", None
+        root = cwd.resolve(strict=False)
+        try:
+            cand.relative_to(root)
+        except ValueError:
+            dest_resolved = explicit_destination.resolve(strict=False) if explicit_destination else None
+            if dest_resolved and (cand == dest_resolved or str(cand).startswith(str(dest_resolved))):
+                pass
+            else:
+                return False, f"Path outside workspace root '{root}': '{cand}'", None
+        return True, "", cand
+
+    def safe_read_file(path: Path, max_bytes: int = 1_000_000) -> Tuple[bool, str]:  # type: ignore
+        try:
+            if not path.exists() or not path.is_file():
+                return False, f"File does not exist: {path}"
+            return True, path.read_text(encoding="utf-8", errors="replace")
+        except Exception as exc:
+            return False, f"Error reading file '{path}': {exc}"
+
+    def safe_list_directory(path: Path, max_entries: int = 100) -> Tuple[bool, str]:  # type: ignore
+        try:
+            if not path.exists() or not path.is_dir():
+                return False, f"Directory does not exist: {path}"
+            entries = []
+            for item in sorted(path.iterdir()):
+                prefix = "[DIR] " if item.is_dir() else "[FILE]"
+                entries.append(f"{prefix} {item.name}")
+            return True, "\n".join(entries) if entries else "(empty directory)"
+        except Exception as exc:
+            return False, f"Error listing directory '{path}': {exc}"
+
+    def safe_write_file(path: Path, content: str) -> Tuple[bool, str, Dict[str, Any]]:  # type: ignore
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            return True, f"File written successfully: {path.name}", {"path": str(path), "size": len(content)}
+        except Exception as exc:
+            return False, f"Write error for '{path}': {exc}", {}
+
+
+def permission_response_is_approved(response: Any, request_id: int) -> bool:
+    if not isinstance(response, dict) or response.get("id") != request_id:
+        return False
+    result = response.get("result")
+    outcome = result.get("outcome") if isinstance(result, dict) else None
+    return (
+        isinstance(outcome, dict)
+        and outcome.get("outcome") == "selected"
+        and outcome.get("optionId") == "allow"
+    )
+
+
+_STD_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+_OPENROUTER_REFERER = "http://localhost:8765"
+_OPENROUTER_TITLE = "Vega-IDE Orchestrator"
+
+_COOLDOWN_LOCK = threading.Lock()
+_CIRCUIT_STORE = orchestrator_runtime.CircuitBreakerStore(BRIDGE_DIR / "state" / "circuit_breakers.json")
+_ORIGINAL_URLOPEN = urllib.request.urlopen
+_retry_sleep = time.sleep
+# cache_key -> (expires_monotonic, [model_id, ...])
+_MODEL_DISCOVERY_CACHE: Dict[str, Tuple[float, List[str]]] = {}
+_RESOLVED_GEMINI_MODEL_CACHE: Dict[str, str] = {}
+_FAILED_GEMINI_MODELS: Dict[str, set[str]] = {}
+_VERIFIED_DISCOVERED_MODELS: set[Tuple[str, str]] = set()
+_DISCOVERY_TTL_SECONDS = 600.0
+_PROVIDER_COOLDOWN_SECONDS = 60.0
+_HTTP_CONNECT_TIMEOUT_SECONDS = 8.0
+_GEMINI_ATTEMPT_TIMEOUT_SECONDS = 30
+_ZAI_HTTP_TIMEOUT_SECONDS = 30
+_TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
+_IMMEDIATE_FAILOVER_HTTP_CODES = frozenset({401, 402, 403, 404, 429})
+_SHORT_RETRY_AFTER_LIMIT_SECONDS = 3.0
+
+
+@dataclass
+class ProviderCallResult:
+    """Structured result returned by all bridge provider callers."""
+
+    text: str = ""
+    usage: Dict[str, Any] = field(default_factory=dict)
+    finish_reason: Optional[str] = None
+    status_code: Optional[int] = None
+    retry_after: Optional[float] = None
+    error_category: Optional[str] = None
+    error_summary: Optional[str] = None
+    provider: str = ""
+    model: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.error_category is None and bool(self.text.strip())
+
+
+def _is_token_depleted(finish_reason: Optional[str]) -> bool:
+    return str(finish_reason or "").strip().lower() in {"length", "max_tokens"}
+
+
+def _coerce_provider_result(raw: Any, provider: str = "", model: str = "") -> ProviderCallResult:
+    if isinstance(raw, ProviderCallResult):
+        return raw
+    if isinstance(raw, str):
+        return ProviderCallResult(
+            text=raw,
+            status_code=200,
+            finish_reason="stop",
+            provider=provider,
+            model=model,
+        )
+    return ProviderCallResult(
+        text="",
+        error_category="invalid_response",
+        error_summary=f"{provider.title()} returned unexpected response type: {type(raw).__name__}",
+        provider=provider,
+        model=model,
+    )
+
+
+def _get_circuit_store() -> orchestrator_runtime.CircuitBreakerStore:
+    return _CIRCUIT_STORE
+
+
+def _provider_quota_group(provider: str) -> Optional[str]:
+    spec = PROVIDERS.get((provider or "").strip().lower())
+    return spec.quota_group if spec else None
+
+CASCADE_STAGES: Tuple[Dict[str, Any], ...] = (
+    {
+        "stage": 1,
+        "provider": "openrouter",
+        "label": "OpenRouter",
+        "env_var": "OPENROUTER_API_KEY",
+        "default_model": "openrouter/free",
+    },
+    {
+        "stage": 2,
+        "provider": "groq",
+        "label": "Groq",
+        "env_var": "GROQ_API_KEY",
+        "default_model": "llama-3.3-70b-versatile",
+    },
+    {
+        "stage": 3,
+        "provider": "gemini",
+        "label": "Google Gemini",
+        "env_var": "GEMINI_API_KEY",
+        "default_model": "gemini-2.5-flash",
+    },
+    {
+        "stage": 4,
+        "provider": "nvidia",
+        "label": "Nvidia NIM",
+        "env_var": "NVIDIA_API_KEY",
+        "default_model": "nvidia/nemotron-3-ultra-550b-a55b",
+    },
+    {
+        "stage": 5,
+        "provider": "cloudflare",
+        "label": "Cloudflare Workers AI",
+        "env_var": "CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID",
+        "default_model": "@cf/zai-org/glm-4.7-flash",
+    },
+    {
+        "stage": 6,
+        "provider": "zai",
+        "label": "Z.ai",
+        "env_var": "ZAI_API_KEY",
+        "default_model": "glm-4.5-flash",
+    },
+    {
+        "stage": 7,
+        "provider": "cohere",
+        "label": "Cohere",
+        "env_var": "COHERE_API_KEY",
+        "default_model": "command-r-08-2024",
+    },
+    {
+        "stage": 8,
+        "provider": "github",
+        "label": "GitHub Copilot CLI",
+        "env_var": "GitHub CLI (copilot.exe)",
+        "default_model": "copilot-cli",
+    },
+    {
+        "stage": 9,
+        "provider": "ollama",
+        "label": "Local Ollama (Fallback)",
+        "env_var": "OLLAMA_HOST (local 127.0.0.1:11434)",
+        "default_model": "vega:latest",
+    },
+)
+
+
+class ProviderCooldownError(RuntimeError):
+    """Raised immediately (<0.3s) when a provider is in cooldown or key-invalid state."""
+
+
+def sanitize_env_value(value: Any) -> str:
+    """Strip quotes, spaces, and carriage returns from .env values."""
+    text = str(value or "").replace("\r", "").replace("\n", "").strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+        text = text[1:-1].strip()
+    return text.strip("\"'").strip()
+
+
+def set_provider_cooldown(
+    provider: str,
+    seconds: float = _PROVIDER_COOLDOWN_SECONDS,
+    reason: str = "COOLDOWN",
+    detail: str = "",
+    model: str = "",
+) -> None:
+    prov = (provider or "").strip().lower()
+    if not prov or prov == "ollama":
+        return
+    _get_circuit_store().record_failure(
+        prov,
+        model or "*",
+        detail or reason,
+        quota_group=_provider_quota_group(prov),
+        duration_override=float(seconds),
+        kind_override=reason,
+        scope="provider",
+        detail=detail[:300],
+    )
+
+
+def get_provider_cooldown(provider: str, model: str = "") -> Optional[Tuple[float, str, str]]:
+    prov = (provider or "").strip().lower()
+    if not prov or prov == "ollama":
+        return None
+    is_open, rem, reason, detail = _get_circuit_store().remaining_seconds(
+        prov,
+        model or "*",
+        quota_group=_provider_quota_group(prov),
+    )
+    if not is_open:
+        return None
+    return (rem, str(reason or "COOLDOWN"), str(detail or ""))
+
+
+def clear_provider_cooldowns(provider: Optional[str] = None, model: str = "") -> None:
+    store = _get_circuit_store()
+    if provider:
+        prov = provider.strip().lower()
+        store.clear(prov, model, quota_group=_provider_quota_group(prov))
+    else:
+        store.reset_all()
+
+
+def _sanitize_error_body(raw_body: str, env_values: Optional[Dict[str, str]] = None) -> str:
+    """Extract and sanitize an upstream HTTP error body without leaking credentials."""
+    text = str(raw_body or "").strip()
+    if not text:
+        return ""
+    extracted = text
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, dict):
+                parts = [str(err_obj.get(k) or "").strip() for k in ("message", "type", "code", "status") if err_obj.get(k)]
+                if parts:
+                    extracted = " | ".join(parts)
+            elif isinstance(err_obj, str) and err_obj.strip():
+                extracted = err_obj.strip()
+            else:
+                for k in ("message", "detail", "errors"):
+                    val = parsed.get(k)
+                    if isinstance(val, str) and val.strip():
+                        extracted = val.strip()
+                        break
+                    if isinstance(val, list) and val:
+                        first = val[0]
+                        if isinstance(first, dict) and first.get("message"):
+                            extracted = str(first["message"]).strip()
+                            break
+                        if isinstance(first, str) and first.strip():
+                            extracted = first.strip()
+                            break
+    except Exception:
+        pass
+    extracted = re.sub(r"<[^>]+>", " ", extracted)
+    extracted = re.sub(r"(?i)bearer\s+[A-Za-z0-9._\-+/=]+", "Bearer [REDACTED]", extracted)
+    extracted = re.sub(r"\b(?:sk|gsk|pk|rk|hf|ghp|github_pat)_[A-Za-z0-9_\-]{12,}\b", "[REDACTED]", extracted)
+    extracted = re.sub(r"\bsk-[A-Za-z0-9_\-]{16,}\b", "[REDACTED]", extracted)
+    extracted = re.sub(r"\bAIza[0-9A-Za-z_\-]{20,}\b", "[REDACTED]", extracted)
+    secrets_pool: List[str] = []
+    for k in (
+        "OPENROUTER_API_KEY",
+        "GROQ_API_KEY",
+        "GEMINI_API_KEY",
+        "NVIDIA_API_KEY",
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_API_KEY",
+        "ZAI_API_KEY",
+        "GLM_API_KEY",
+        "COHERE_API_KEY",
+    ):
+        val = (env_values or {}).get(k) or os.environ.get(k, "")
+        clean_val = sanitize_env_value(val)
+        if len(clean_val) >= 8:
+            secrets_pool.append(clean_val)
+    for sec in secrets_pool:
+        extracted = extracted.replace(sec, "[REDACTED]")
+    extracted = re.sub(r"\s+", " ", extracted).strip()
+    return extracted[:400]
+
+
+def _parse_retry_after(headers: Any) -> Optional[float]:
+    """Parse HTTP Retry-After header as seconds (float) if present and valid."""
+    if not headers:
+        return None
+    raw = None
+    try:
+        raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+        if raw is None and hasattr(headers, "get"):
+            raw = headers.get("retry-after")
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    val_str = str(raw).strip()
+    if not val_str:
+        return None
+    try:
+        secs = float(val_str)
+        return max(0.0, secs)
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(val_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except Exception:
+        return None
+
+
+def _classify_http_error(code: int, body_text: str) -> str:
+    body_lower = str(body_text or "").lower()
+    if code == 401:
+        return "auth_error"
+    if code == 402:
+        return "quota_exhausted"
+    if code == 403:
+        if any(tok in body_lower for tok in ("quota", "credit", "free-models-per-day", "insufficient")):
+            return "quota_exhausted"
+        return "auth_error"
+    if code == 404:
+        return "model_not_found"
+    if code == 429:
+        if any(
+            tok in body_lower
+            for tok in ("free-models-per-day", "daily quota", "monthly quota", "account quota", "usage limit", "3036")
+        ):
+            return "shared_quota"
+        return "rate_limit"
+    if code in _TRANSIENT_HTTP_CODES:
+        return "transient_server_error"
+    if code == 500:
+        return "server_error"
+    if code == 400:
+        if any(
+            tok in body_lower
+            for tok in ("api_key_invalid", "invalid api key", "invalid_api_key", "incorrect api key")
+        ):
+            return "auth_error"
+        return "bad_request"
+    return "http_error"
+
+
+def _format_http_error(provider: str, exc: BaseException) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        body_hint = ""
+        try:
+            raw_body = exc.read()
+            if isinstance(raw_body, bytes):
+                body_hint = _sanitize_error_body(raw_body.decode("utf-8", errors="replace"))
+            elif isinstance(raw_body, str):
+                body_hint = _sanitize_error_body(raw_body)
+        except Exception:
+            body_hint = ""
+        reason_part = body_hint or str(exc.reason or "Request rejected")
+        return f"{provider.title()} HTTP {exc.code}: {reason_part}"
+    msg = _sanitize_error_body(str(exc or ""))
+    return f"{provider.title()}: {msg[:240]}" if msg else f"{provider.title()} request failed"
+
+
+def _record_http_error_cooldown(
+    provider: str,
+    exc: urllib.error.HTTPError,
+    *,
+    body_text: str = "",
+    retry_after: Optional[float] = None,
+    model: str = "",
+) -> Tuple[str, str]:
+    """Record HTTP error cooldown in CircuitBreakerStore; return (category, detail)."""
+    code = int(getattr(exc, "code", 0) or 0)
+    if not body_text:
+        try:
+            raw_body = exc.read()
+            if isinstance(raw_body, bytes):
+                body_text = _sanitize_error_body(raw_body.decode("utf-8", errors="replace"))
+            elif isinstance(raw_body, str):
+                body_text = _sanitize_error_body(raw_body)
+        except Exception:
+            body_text = ""
+    category = _classify_http_error(code, body_text)
+    detail = f"HTTP {code}: {body_text or exc.reason or 'error'}"
+    if category == "model_not_found":
+        return category, detail
+    if category == "auth_error":
+        set_provider_cooldown(provider, 300.0, reason="INVALID_KEY", detail=detail, model=model)
+    elif category == "shared_quota":
+        cd_secs = float(retry_after) if (retry_after and retry_after > 0) else 3600.0
+        _get_circuit_store().record_failure(
+            provider,
+            model or "*",
+            detail,
+            quota_group=_provider_quota_group(provider),
+            duration_override=cd_secs,
+            kind_override="shared_quota",
+            scope="group" if _provider_quota_group(provider) else "provider",
+            detail=detail[:300],
+        )
+    elif category == "quota_exhausted":
+        cd_secs = float(retry_after) if (retry_after and retry_after > 0) else 900.0
+        set_provider_cooldown(provider, cd_secs, reason="quota_exhausted", detail=detail, model=model)
+    elif category == "rate_limit":
+        cd_secs = float(retry_after) if (retry_after and retry_after > 0) else _PROVIDER_COOLDOWN_SECONDS
+        set_provider_cooldown(provider, cd_secs, reason="COOLDOWN", detail=detail, model=model)
+    elif category == "transient_server_error":
+        cd_secs = float(retry_after) if (retry_after and retry_after > 0) else _PROVIDER_COOLDOWN_SECONDS
+        set_provider_cooldown(provider, cd_secs, reason="COOLDOWN", detail=detail, model=model)
+    elif code == 400:
+        set_provider_cooldown(provider, _PROVIDER_COOLDOWN_SECONDS, reason="COOLDOWN", detail=detail, model=model)
+    return category, detail
+
+
+class _SplitTimeoutHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: Optional[int] = None, timeout: float = 30.0, connect_timeout: float = 8.0, **kwargs: Any):
+        self._connect_timeout = float(connect_timeout)
+        self._read_timeout = float(timeout)
+        super().__init__(host, port=port, timeout=self._connect_timeout, **kwargs)
+
+    def connect(self) -> None:
+        self.timeout = self._connect_timeout
+        super().connect()
+        if self.sock is not None:
+            self.sock.settimeout(self._read_timeout)
+        self.timeout = self._read_timeout
+
+
+class _SplitTimeoutHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: Optional[int] = None, timeout: float = 30.0, connect_timeout: float = 8.0, **kwargs: Any):
+        self._connect_timeout = float(connect_timeout)
+        self._read_timeout = float(timeout)
+        super().__init__(host, port=port, timeout=self._connect_timeout, **kwargs)
+
+    def connect(self) -> None:
+        self.timeout = self._connect_timeout
+        super().connect()
+        if self.sock is not None:
+            self.sock.settimeout(self._read_timeout)
+        self.timeout = self._read_timeout
+
+
+class _SplitTimeoutHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, connect_timeout: float, read_timeout: float):
+        super().__init__()
+        self._connect_timeout = connect_timeout
+        self._read_timeout = read_timeout
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        def _factory(host: str, **kwargs: Any) -> _SplitTimeoutHTTPConnection:
+            kwargs.pop("timeout", None)
+            return _SplitTimeoutHTTPConnection(
+                host,
+                timeout=self._read_timeout,
+                connect_timeout=self._connect_timeout,
+                **kwargs,
+            )
+
+        return self.do_open(_factory, req)
+
+
+class _SplitTimeoutHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, connect_timeout: float, read_timeout: float):
+        super().__init__()
+        self._connect_timeout = connect_timeout
+        self._read_timeout = read_timeout
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        def _factory(host: str, **kwargs: Any) -> _SplitTimeoutHTTPSConnection:
+            kwargs.pop("timeout", None)
+            return _SplitTimeoutHTTPSConnection(
+                host,
+                timeout=self._read_timeout,
+                connect_timeout=self._connect_timeout,
+                **kwargs,
+            )
+
+        return self.do_open(_factory, req, context=self._context)
+
+
+def _urlopen_with_timeouts(
+    req: urllib.request.Request,
+    *,
+    connect_timeout: float = _HTTP_CONNECT_TIMEOUT_SECONDS,
+    read_timeout: float = 30.0,
+) -> Any:
+    """Perform HTTP request with separate connect (8s) and read (30s) timeouts.
+
+    Falls back to urllib.request.urlopen when tests monkeypatch it.
+    """
+    if urllib.request.urlopen is not _ORIGINAL_URLOPEN:
+        return urllib.request.urlopen(req, timeout=read_timeout)
+    opener = urllib.request.build_opener(
+        _SplitTimeoutHTTPHandler(connect_timeout, read_timeout),
+        _SplitTimeoutHTTPSHandler(connect_timeout, read_timeout),
+    )
+    return opener.open(req, timeout=read_timeout)
+
+
+def _http_post_json(
+    provider: str,
+    model: str,
+    req: urllib.request.Request,
+    *,
+    read_timeout: float = 30.0,
+    connect_timeout: float = _HTTP_CONNECT_TIMEOUT_SECONDS,
+    max_transient_retries: int = 2,
+    record_cooldown_codes: bool = True,
+) -> Tuple[Optional[int], Optional[Dict[str, Any]], Optional[ProviderCallResult]]:
+    """POST JSON with 1-2 short jittered retries ONLY on 502/503/504 (and single retry for 429 Retry-After <= 3s).
+
+    Fails over immediately on 401/402/403/404/429 (unless Retry-After <= 3s) and preserves sanitized error bodies.
+    """
+    for attempt in range(max_transient_retries + 1):
+        try:
+            with _urlopen_with_timeouts(req, connect_timeout=connect_timeout, read_timeout=read_timeout) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                raw = resp.read()
+                parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                return status, None, ProviderCallResult(
+                    status_code=status,
+                    error_category="invalid_response",
+                    error_summary=f"{provider.title()} returned an invalid JSON response object",
+                    provider=provider,
+                    model=model,
+                )
+            return status, parsed, None
+        except urllib.error.HTTPError as he:
+            code = int(getattr(he, "code", 0) or 0)
+            raw_body = ""
+            try:
+                b = he.read()
+                raw_body = b.decode("utf-8", errors="replace") if isinstance(b, bytes) else str(b or "")
+            except Exception:
+                raw_body = ""
+            sanitized_body = _sanitize_error_body(raw_body)
+            retry_after = _parse_retry_after(getattr(he, "headers", None))
+            category = _classify_http_error(code, sanitized_body)
+            reason_text = sanitized_body or str(he.reason or "Request rejected")
+            error_summary = f"{provider.title()} HTTP {code}: {reason_text}"
+
+            if code in _TRANSIENT_HTTP_CODES and attempt < max_transient_retries:
+                delay = min(2.0, 0.35 * (2 ** attempt) + random.uniform(0.05, 0.25))
+                _retry_sleep(delay)
+                continue
+
+            if (
+                code == 429
+                and attempt == 0
+                and retry_after is not None
+                and 0.0 < retry_after <= _SHORT_RETRY_AFTER_LIMIT_SECONDS
+            ):
+                _retry_sleep(retry_after)
+                continue
+
+            if record_cooldown_codes and code in {400, 401, 402, 403, 429, 502, 503, 504}:
+                _record_http_error_cooldown(
+                    provider,
+                    he,
+                    body_text=sanitized_body,
+                    retry_after=retry_after,
+                    model=model,
+                )
+            return code, None, ProviderCallResult(
+                status_code=code,
+                retry_after=retry_after,
+                error_category=category,
+                error_summary=error_summary,
+                provider=provider,
+                model=model,
+            )
+        except (TimeoutError, socket.timeout):
+            return None, None, ProviderCallResult(
+                error_category="timeout",
+                error_summary=f"{provider.title()} request timed out after {int(read_timeout)}s",
+                provider=provider,
+                model=model,
+            )
+        except urllib.error.URLError as ue:
+            reason = getattr(ue, "reason", ue)
+            if isinstance(reason, (TimeoutError, socket.timeout)):
+                return None, None, ProviderCallResult(
+                    error_category="timeout",
+                    error_summary=f"{provider.title()} request timed out after {int(read_timeout)}s",
+                    provider=provider,
+                    model=model,
+                )
+            return None, None, ProviderCallResult(
+                error_category="network_error",
+                error_summary=f"{provider.title()} network error: {_sanitize_error_body(str(reason))}",
+                provider=provider,
+                model=model,
+            )
+        except json.JSONDecodeError as je:
+            return None, None, ProviderCallResult(
+                error_category="invalid_response",
+                error_summary=f"{provider.title()} returned invalid JSON: {je}",
+                provider=provider,
+                model=model,
+            )
+        except OSError as oe:
+            return None, None, ProviderCallResult(
+                error_category="network_error",
+                error_summary=f"{provider.title()} connection error: {_sanitize_error_body(str(oe))}",
+                provider=provider,
+                model=model,
+            )
+    return None, None, ProviderCallResult(
+        error_category="transient_server_error",
+        error_summary=f"{provider.title()} failed after {max_transient_retries} retries",
+        provider=provider,
+        model=model,
+    )
+
+
+def load_env() -> Dict[str, str]:
+    env: Dict[str, str] = {}
+    env_file = BRIDGE_DIR / ".env"
+    if env_file.exists():
+        try:
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                line = line.replace("\r", "").strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    k = sanitize_env_value(k)
+                    v = sanitize_env_value(v)
+                    if k:
+                        env[k] = v
+                        if not os.environ.get(k):
+                            os.environ[k] = v
+        except Exception:
+            pass
+    for key_name in (
+        "OPENROUTER_API_KEY",
+        "GROQ_API_KEY",
+        "GEMINI_API_KEY",
+        "NVIDIA_API_KEY",
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_API_KEY",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "ZAI_API_KEY",
+        "GLM_API_KEY",
+        "COHERE_API_KEY",
+    ):
+        val = sanitize_env_value(env.get(key_name) or os.environ.get(key_name, ""))
+        if val:
+            env[key_name] = val
+    if not env.get("CLOUDFLARE_API_TOKEN") and env.get("CLOUDFLARE_API_KEY"):
+        env["CLOUDFLARE_API_TOKEN"] = env["CLOUDFLARE_API_KEY"]
+    if not env.get("ZAI_API_KEY") and env.get("GLM_API_KEY"):
+        env["ZAI_API_KEY"] = env["GLM_API_KEY"]
+    return env
+
+
+def _discover_groq_models(api_key: str, timeout: int = 10) -> List[str]:
+    cache_key = f"groq:{hashlib.sha256(api_key.encode('utf-8')).hexdigest()[:12]}"
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        cached = _MODEL_DISCOVERY_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return list(cached[1])
+    url = "https://api.groq.com/openai/v1/models"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": _STD_USER_AGENT,
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        rows = data.get("data") if isinstance(data, dict) else []
+        ids = [
+            str(r.get("id", "")).strip()
+            for r in (rows or [])
+            if isinstance(r, dict) and r.get("active", True) and r.get("id")
+        ]
+        if ids:
+            with _COOLDOWN_LOCK:
+                _MODEL_DISCOVERY_CACHE[cache_key] = (now + _DISCOVERY_TTL_SECONDS, list(ids))
+        return ids
+    except Exception:
+        return []
+
+
+def _select_best_groq_model(requested_model: str, api_key: str) -> Tuple[str, bool]:
+    """Return (selected_model, catalog_verified) for Groq using 10-min cached /models discovery."""
+    preferred = [
+        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-120b",
+        "qwen/qwen3-32b",
+        "llama-3.1-8b-instant",
+    ]
+    approved = APPROVED_FREE_MODELS.get("groq", frozenset())
+    active = _discover_groq_models(api_key)
+    if active:
+        active_lower = {m.lower(): m for m in active}
+        if requested_model and requested_model.lower() in active_lower:
+            return active_lower[requested_model.lower()], True
+        for cand in preferred:
+            if cand.lower() in active_lower:
+                return active_lower[cand.lower()], True
+        chat_candidates = [
+            m for m in active
+            if not any(bad in m.lower() for bad in ("whisper", "guard", "tts", "safeguard", "orpheus"))
+        ]
+        if chat_candidates:
+            return chat_candidates[0], True
+    if requested_model and requested_model.lower() in approved:
+        return requested_model, False
+    return "llama-3.3-70b-versatile", False
+
+
+def _gemini_key_hash(api_key: str) -> str:
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
+
+
+def _clear_gemini_cache(api_key: str) -> None:
+    kh = _gemini_key_hash(api_key)
+    with _COOLDOWN_LOCK:
+        _MODEL_DISCOVERY_CACHE.pop(f"gemini:{kh}", None)
+        _RESOLVED_GEMINI_MODEL_CACHE.pop(kh, None)
+
+
+def _discover_gemini_models(api_key: str, timeout: int = 10, force_refresh: bool = False) -> List[str]:
+    kh = _gemini_key_hash(api_key)
+    cache_key = f"gemini:{kh}"
+    now = time.monotonic()
+    if not force_refresh:
+        with _COOLDOWN_LOCK:
+            cached = _MODEL_DISCOVERY_CACHE.get(cache_key)
+            if cached and cached[0] > now:
+                return list(cached[1])
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={urllib.parse.quote(api_key, safe='')}"
+    req = urllib.request.Request(url, headers={"User-Agent": _STD_USER_AGENT}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        rows = data.get("models") if isinstance(data, dict) else []
+        ids: List[str] = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            methods = row.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = str(row.get("name", "")).strip()
+            if name.startswith("models/"):
+                name = name[len("models/"):]
+            if name:
+                ids.append(name)
+        if ids:
+            with _COOLDOWN_LOCK:
+                _MODEL_DISCOVERY_CACHE[cache_key] = (now + _DISCOVERY_TTL_SECONDS, list(ids))
+        return ids
+    except Exception:
+        return []
+
+
+def _gemini_model_candidates(preferred_model: str, api_key: str, force_refresh: bool = False) -> Tuple[List[str], bool]:
+    """Return ordered text generateContent Gemini models from live discovery and fallback preferences."""
+    clean_req = preferred_model[len("models/"):] if preferred_model.startswith("models/") else preferred_model
+    kh = _gemini_key_hash(api_key)
+    with _COOLDOWN_LOCK:
+        persisted = _RESOLVED_GEMINI_MODEL_CACHE.get(kh, "")
+        failed_set = set(_FAILED_GEMINI_MODELS.get(kh, set()))
+
+    active = _discover_gemini_models(api_key, force_refresh=force_refresh)
+    if not active:
+        fallback_list = [
+            m
+            for m in (
+                persisted,
+                clean_req,
+                "gemini-2.5-flash",
+                "gemini-2.0-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-flash-latest",
+            )
+            if m and m.lower() not in failed_set
+        ]
+        return (fallback_list or [clean_req or "gemini-2.5-flash"]), False
+
+    def _is_text_gemini(m: str) -> bool:
+        ml = m.lower()
+        if not ml.startswith("gemini-"):
+            return False
+        bad_tokens = (
+            "embedding", "-tts", "-image", "transcribe", "robotics",
+            "computer-use", "lyria", "nano-banana", "omni", "antigravity",
+            "deep-research", "aqa",
+        )
+        return not any(tok in ml for tok in bad_tokens)
+
+    def _version_sort_key(m: str) -> Tuple[int, float, int, str]:
+        ml = m.lower()
+        tier_score = 3 if "flash" in ml and "lite" not in ml else (2 if "flash-lite" in ml else (1 if "pro" in ml else 0))
+        ver_match = re.match(r"gemini-(\d+(?:\.\d+)?)", ml)
+        ver_num = float(ver_match.group(1)) if ver_match else 0.0
+        stable_score = 0 if ("preview" in ml or "exp" in ml) else 1
+        return (tier_score, ver_num, stable_score, ml)
+
+    text_models = [m for m in active if _is_text_gemini(m)]
+    if not text_models:
+        text_models = [m for m in active if "embedding" not in m.lower() and "-tts" not in m.lower()] or list(active)
+
+    active_lower = {m.lower(): m for m in text_models}
+    ordered: List[str] = []
+
+    def _add(slug: str) -> None:
+        if not slug:
+            return
+        canon = active_lower.get(slug.lower(), slug if slug in active else "")
+        if canon and canon.lower() not in failed_set and canon not in ordered:
+            ordered.append(canon)
+
+    _add(persisted)
+
+    # Prefer known-working fast flash models first so the first probe succeeds
+    # without wasting time on deprecated or non-existent model IDs.
+    for fixed in (
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-2.5-pro",
+    ):
+        _add(fixed)
+    if clean_req and "preview" not in clean_req.lower():
+        _add(clean_req)
+    for m in sorted(text_models, key=_version_sort_key, reverse=True):
+        _add(m)
+
+    if not ordered:
+        ordered = [clean_req or text_models[0]]
+    return ordered, True
+
+
+def resolve_gemini_model(preferred_model: str, api_key: str, *, force_refresh: bool = False) -> Tuple[str, bool]:
+    """Resolve the newest non-deprecated live generateContent model for Google Gemini."""
+    candidates, verified = _gemini_model_candidates(preferred_model, sanitize_env_value(api_key), force_refresh=force_refresh)
+    return candidates[0], verified
+
+
+def _select_best_gemini_model(requested_model: str, api_key: str) -> Tuple[str, bool]:
+    return resolve_gemini_model(requested_model, api_key)
+
+
+def _discover_nvidia_models(api_key: str, timeout: int = 10) -> List[str]:
+    cache_key = f"nvidia:{hashlib.sha256(api_key.encode('utf-8')).hexdigest()[:12]}"
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        cached = _MODEL_DISCOVERY_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return list(cached[1])
+    url = "https://integrate.api.nvidia.com/v1/models"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": _STD_USER_AGENT,
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        rows = data.get("data") if isinstance(data, dict) else []
+        ids = [str(r.get("id", "")).strip() for r in (rows or []) if isinstance(r, dict) and r.get("id")]
+        if ids:
+            with _COOLDOWN_LOCK:
+                _MODEL_DISCOVERY_CACHE[cache_key] = (now + _DISCOVERY_TTL_SECONDS, list(ids))
+        return ids
+    except Exception:
+        return []
+
+
+def _call_openrouter_via_curl(
+    url: str,
+    payload: Dict[str, Any],
+    api_key: str,
+    timeout: int = 30,
+) -> Optional[Dict[str, Any]]:
+    curl_exe = shutil.which("curl.exe") or shutil.which("curl")
+    if not curl_exe:
+        return None
+    cmd = [
+        curl_exe,
+        "-sS",
+        "--max-time",
+        str(max(5, int(timeout))),
+        "-X",
+        "POST",
+        url,
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        f"Authorization: Bearer {api_key}",
+        "-H",
+        f"HTTP-Referer: {_OPENROUTER_REFERER}",
+        "-H",
+        f"X-Title: {_OPENROUTER_TITLE}",
+        "-H",
+        f"User-Agent: {_STD_USER_AGENT}",
+        "-d",
+        json.dumps(payload, ensure_ascii=False),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout + 5, shell=False)
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        parsed = json.loads(proc.stdout)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _check_bridge_authorization(provider: str, model: str, catalog_verified: bool = False) -> None:
+    decision = authorize_model_request(provider, model)
+    if decision.eligible:
+        return
+    if catalog_verified or (provider.lower(), model.lower()) in _VERIFIED_DISCOVERED_MODELS:
+        if getattr(decision, "status", "") != "PAID":
+            return
+    raise RuntimeError(f"Zero-cost policy blocked {provider} model: {decision.reason}")
+
+
+def _extract_openai_chat_meta(data: Dict[str, Any]) -> Tuple[str, Optional[str], Dict[str, Any]]:
+    choices = data.get("choices")
+    finish_reason: Optional[str] = None
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        fr = choices[0].get("finish_reason")
+        if fr is not None:
+            finish_reason = str(fr)
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    return _extract_openai_chat_text(data), finish_reason, usage
+
+
+def _call_gemini_once(
+    clean_model: str,
+    messages: List[Dict[str, str]],
+    clean_key: str,
+    timeout: int,
+    catalog_verified: bool,
+) -> ProviderCallResult:
+    if catalog_verified:
+        _VERIFIED_DISCOVERED_MODELS.add(("gemini", clean_model.lower()))
+    _check_bridge_authorization("gemini", clean_model, catalog_verified=catalog_verified)
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(clean_model, safe='-_.')}:generateContent"
+
+    contents: List[Dict[str, Any]] = []
+    system_parts: List[str] = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = str(m.get("content", ""))
+        text_val = content.strip() or "Hello"
+        if role == "system":
+            system_parts.append(text_val)
+        elif role in ("assistant", "model"):
+            contents.append({"role": "model", "parts": [{"text": text_val}]})
+        else:
+            contents.append({"role": "user", "parts": [{"text": text_val}]})
+
+    # Merge consecutive identical roles for Gemini API format conformance
+    merged: List[Dict[str, Any]] = []
+    for c in contents:
+        if merged and merged[-1]["role"] == c["role"]:
+            merged[-1]["parts"][0]["text"] += "\n\n" + c["parts"][0]["text"]
+        else:
+            merged.append(c)
+    if not merged:
+        merged = [{"role": "user", "parts": [{"text": "Continue"}]}]
+    elif merged[0]["role"] != "user":
+        merged.insert(0, {"role": "user", "parts": [{"text": "Hello"}]})
+
+    payload: Dict[str, Any] = {
+        "contents": merged,
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
+    }
+    if system_parts:
+        sys_text = "\n\n".join(system_parts)
+        payload["systemInstruction"] = {"parts": [{"text": sys_text}]}
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": clean_key,
+            "User-Agent": _STD_USER_AGENT,
+        },
+        method="POST",
+    )
+    status_code, data, err_result = _http_post_json(
+        "gemini",
+        clean_model,
+        req,
+        read_timeout=float(timeout),
+        connect_timeout=_HTTP_CONNECT_TIMEOUT_SECONDS,
+        record_cooldown_codes=False,
+    )
+    if err_result is not None:
+        return err_result
+    assert data is not None
+    candidates_list = data.get("candidates", [])
+    if not candidates_list:
+        return ProviderCallResult(
+            status_code=status_code,
+            error_category="empty_response",
+            error_summary="Gemini returned no candidates",
+            provider="gemini",
+            model=clean_model,
+        )
+    cand0 = candidates_list[0] if isinstance(candidates_list[0], dict) else {}
+    finish_reason = str(cand0.get("finishReason")) if cand0.get("finishReason") is not None else None
+    usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+    parts = (cand0.get("content") or {}).get("parts", []) if isinstance(cand0.get("content"), dict) else []
+    text = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+    if not text:
+        return ProviderCallResult(
+            status_code=status_code,
+            finish_reason=finish_reason,
+            usage=usage,
+            error_category="empty_response",
+            error_summary="Gemini returned no text content",
+            provider="gemini",
+            model=clean_model,
+        )
+    return ProviderCallResult(
+        text=text,
+        usage=usage,
+        finish_reason=finish_reason,
+        status_code=status_code,
+        provider="gemini",
+        model=clean_model,
+    )
+
+
+def call_gemini(model: str, messages: str | List[Dict[str, str]], api_key: str, timeout: int = 30) -> ProviderCallResult:
+    clean_key = sanitize_env_value(api_key)
+    kh = _gemini_key_hash(clean_key)
+    if isinstance(messages, str):
+        messages = [{"role": "user", "content": messages}]
+
+    clean_model, catalog_verified = resolve_gemini_model(model, clean_key)
+    primary_timeout = min(max(int(timeout), 1), _GEMINI_ATTEMPT_TIMEOUT_SECONDS)
+    wall_deadline = time.monotonic() + min(max(int(timeout), 30), 45)
+    first_res = _call_gemini_once(clean_model, messages, clean_key, primary_timeout, catalog_verified)
+    if first_res.ok or _is_token_depleted(first_res.finish_reason):
+        with _COOLDOWN_LOCK:
+            _RESOLVED_GEMINI_MODEL_CACHE[kh] = clean_model
+        return first_res
+
+    # Fail over immediately on auth, quota, forbidden, or rate-limit errors.
+    if first_res.status_code in {401, 402, 403, 429} or first_res.error_category in {
+        "auth_error",
+        "quota_exhausted",
+        "shared_quota",
+        "rate_limit",
+    }:
+        if first_res.status_code is not None:
+            fake_exc = urllib.error.HTTPError("https://generativelanguage.googleapis.com", first_res.status_code, first_res.error_summary or "error", {}, None)
+            _record_http_error_cooldown(
+                "gemini",
+                fake_exc,
+                body_text=first_res.error_summary or "",
+                retry_after=first_res.retry_after,
+                model=clean_model,
+            )
+        return first_res
+
+    # Only fall back to another Gemini model on 404 or timeout/network/transient server error.
+    with _COOLDOWN_LOCK:
+        _FAILED_GEMINI_MODELS.setdefault(kh, set()).add(clean_model.lower())
+    is_404 = first_res.status_code == 404
+    if is_404:
+        _clear_gemini_cache(clean_key)
+
+    candidates, retry_verified = _gemini_model_candidates(model, clean_key, force_refresh=is_404)
+    last_res = first_res
+    max_fallbacks = 1 if is_404 else 2
+    tried = 0
+    for cand in candidates:
+        if cand.lower() == clean_model.lower():
+            continue
+        if tried >= max_fallbacks or time.monotonic() >= wall_deadline:
+            break
+        remaining_budget = max(5, int(min(primary_timeout, wall_deadline - time.monotonic())))
+        tried += 1
+        cand_res = _call_gemini_once(cand, messages, clean_key, remaining_budget, retry_verified)
+        if cand_res.ok or _is_token_depleted(cand_res.finish_reason):
+            with _COOLDOWN_LOCK:
+                _RESOLVED_GEMINI_MODEL_CACHE[kh] = cand
+            return cand_res
+        last_res = cand_res
+        if cand_res.status_code in {401, 402, 403, 429} or cand_res.error_category in {
+            "auth_error",
+            "quota_exhausted",
+            "shared_quota",
+            "rate_limit",
+        }:
+            break
+        with _COOLDOWN_LOCK:
+            _FAILED_GEMINI_MODELS.setdefault(kh, set()).add(cand.lower())
+
+    if last_res.status_code is not None and last_res.status_code in {400, 401, 402, 403, 429, 502, 503, 504}:
+        fake_exc = urllib.error.HTTPError("https://generativelanguage.googleapis.com", last_res.status_code, last_res.error_summary or "error", {}, None)
+        _record_http_error_cooldown(
+            "gemini",
+            fake_exc,
+            body_text=last_res.error_summary or "",
+            retry_after=last_res.retry_after,
+            model=last_res.model or clean_model,
+        )
+    return last_res
+
+
+def call_cohere(model: str, messages: str | List[Dict[str, str]], api_key: str, timeout: int = 30) -> ProviderCallResult:
+    clean_key = sanitize_env_value(api_key)
+    decision = authorize_model_request("cohere", model)
+    if not decision.eligible:
+        raise RuntimeError(f"Zero-cost policy blocked Cohere model: {decision.reason}")
+
+    if isinstance(messages, str):
+        messages = [{"role": "user", "content": messages}]
+
+    url = "https://api.cohere.com/v2/chat"
+    cohere_msgs: List[Dict[str, str]] = []
+    for m in messages:
+        role = m.get("role", "user")
+        if role not in {"user", "assistant", "system"}:
+            role = "user"
+        cohere_msgs.append({"role": role, "content": str(m.get("content", ""))})
+
+    candidate_models = [model] if model else ["command-r-08-2024"]
+    for alt in ("command-r-08-2024", "command-a-03-2025"):
+        if alt not in candidate_models:
+            candidate_models.append(alt)
+
+    last_res: Optional[ProviderCallResult] = None
+    for cand_model in candidate_models:
+        if not authorize_model_request("cohere", cand_model).eligible:
+            continue
+        payload = {"model": cand_model, "messages": cohere_msgs}
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {clean_key}",
+                "Content-Type": "application/json",
+                "User-Agent": _STD_USER_AGENT,
+            },
+            method="POST",
+        )
+        status_code, data, err_res = _http_post_json(
+            "cohere",
+            cand_model,
+            req,
+            read_timeout=float(timeout),
+            connect_timeout=_HTTP_CONNECT_TIMEOUT_SECONDS,
+        )
+        if err_res is not None:
+            last_res = err_res
+            if err_res.status_code in _IMMEDIATE_FAILOVER_HTTP_CODES or err_res.status_code == 400:
+                if err_res.status_code != 404:
+                    return err_res
+            continue
+        assert data is not None
+        msg = data.get("message", {})
+        content = msg.get("content", [])
+        text = "".join(c.get("text", "") for c in content if isinstance(c, dict))
+        finish_reason = str(data.get("finish_reason")) if data.get("finish_reason") is not None else None
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        if text.strip():
+            return ProviderCallResult(
+                text=text,
+                usage=usage,
+                finish_reason=finish_reason,
+                status_code=status_code,
+                provider="cohere",
+                model=cand_model,
+            )
+        last_res = ProviderCallResult(
+            status_code=status_code,
+            finish_reason=finish_reason,
+            usage=usage,
+            error_category="empty_response",
+            error_summary="Cohere returned empty content",
+            provider="cohere",
+            model=cand_model,
+        )
+    if last_res is not None:
+        return last_res
+    return ProviderCallResult(
+        error_category="empty_response",
+        error_summary="Cohere returned no content",
+        provider="cohere",
+        model=model,
+    )
+
+
+def _extract_openai_chat_text(data: Dict[str, Any]) -> str:
+    choices = data.get("choices")
+    content: Any = ""
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        msg_obj = choices[0].get("message")
+        msg_obj = msg_obj if isinstance(msg_obj, dict) else {}
+        content = msg_obj.get("content")
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict) and part.get("type", "text") in {"text", "output_text"}
+            )
+        elif not isinstance(content, str):
+            content = ""
+        if not content.strip():
+            content = msg_obj.get("reasoning") or msg_obj.get("reasoning_content") or ""
+    if not str(content).strip():
+        result = data.get("result")
+        if isinstance(result, dict):
+            content = result.get("response") or ""
+    return str(content)
+
+
+def call_openai_compatible(
+    url: str,
+    model: str,
+    messages: str | List[Dict[str, str]],
+    api_key: str,
+    timeout: int = 30,
+    provider: str | None = None,
+) -> ProviderCallResult:
+    allowed_providers = {"openrouter", "groq", "zai", "nvidia", "cloudflare"}
+    if provider not in allowed_providers:
+        raise RuntimeError("Zero-cost policy blocked an unregistered OpenAI-compatible provider")
+    clean_key = sanitize_env_value(api_key)
+    _check_bridge_authorization(provider, model, catalog_verified=(provider, model.lower()) in _VERIFIED_DISCOVERED_MODELS)
+
+    if isinstance(messages, str):
+        messages = [{"role": "user", "content": messages}]
+
+    std_msgs: List[Dict[str, str]] = []
+    for m in messages:
+        role = m.get("role", "user")
+        if role not in {"user", "assistant", "system"}:
+            role = "user"
+        std_msgs.append({"role": role, "content": str(m.get("content", ""))})
+
+    payload = {
+        "model": model,
+        "messages": std_msgs,
+        "temperature": 0.2,
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": _STD_USER_AGENT,
+    }
+    if provider == "openrouter":
+        headers["HTTP-Referer"] = _OPENROUTER_REFERER
+        headers["X-Title"] = _OPENROUTER_TITLE
+    if clean_key:
+        headers["Authorization"] = f"Bearer {clean_key}"
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    status_code, data, err_res = _http_post_json(
+        provider,
+        model,
+        req,
+        read_timeout=float(timeout),
+        connect_timeout=_HTTP_CONNECT_TIMEOUT_SECONDS,
+    )
+    if err_res is not None:
+        if provider == "openrouter" and err_res.status_code == 403:
+            curl_data = _call_openrouter_via_curl(url, payload, clean_key, timeout=timeout)
+            if isinstance(curl_data, dict) and not curl_data.get("error"):
+                text, finish_reason, usage = _extract_openai_chat_meta(curl_data)
+                if text.strip():
+                    return ProviderCallResult(
+                        text=text,
+                        usage=usage,
+                        finish_reason=finish_reason,
+                        status_code=200,
+                        provider=provider,
+                        model=model,
+                    )
+        return err_res
+
+    assert data is not None
+    content, finish_reason, usage = _extract_openai_chat_meta(data)
+    if not content.strip():
+        return ProviderCallResult(
+            status_code=status_code,
+            finish_reason=finish_reason,
+            usage=usage,
+            error_category="empty_response",
+            error_summary=f"{provider.title()} returned empty content",
+            provider=provider,
+            model=model,
+        )
+    return ProviderCallResult(
+        text=content,
+        usage=usage,
+        finish_reason=finish_reason,
+        status_code=status_code,
+        provider=provider,
+        model=model,
+    )
+
+
+def call_openrouter(model: str, messages: str | List[Dict[str, str]], api_key: str, timeout: int = 30) -> ProviderCallResult:
+    clean_key = sanitize_env_value(api_key)
+    url = "https://openrouter.ai/api/v1/chat/completions"
+    target_model = model or "openrouter/free"
+    res = _coerce_provider_result(
+        call_openai_compatible(url, target_model, messages, clean_key, timeout=timeout, provider="openrouter"),
+        provider="openrouter",
+        model=target_model,
+    )
+    if res.ok or _is_token_depleted(res.finish_reason):
+        return res
+    # Never clear OpenRouter cooldowns on error and never retry on 401/402/403/429/shared_quota.
+    if (
+        target_model != "openrouter/free"
+        and res.status_code in {400, 404}
+        and res.error_category in {"model_not_found", "bad_request"}
+    ):
+        return _coerce_provider_result(
+            call_openai_compatible(url, "openrouter/free", messages, clean_key, timeout=timeout, provider="openrouter"),
+            provider="openrouter",
+            model="openrouter/free",
+        )
+    return res
+
+
+def call_groq(model: str, messages: str | List[Dict[str, str]], api_key: str, timeout: int = 30) -> ProviderCallResult:
+    clean_key = sanitize_env_value(api_key)
+    clean_model, catalog_verified = _select_best_groq_model(model, clean_key)
+    if catalog_verified:
+        _VERIFIED_DISCOVERED_MODELS.add(("groq", clean_model.lower()))
+    res = _coerce_provider_result(
+        call_openai_compatible(
+            "https://api.groq.com/openai/v1/chat/completions",
+            clean_model,
+            messages,
+            clean_key,
+            timeout=timeout,
+            provider="groq",
+        ),
+        provider="groq",
+        model=clean_model,
+    )
+    if res.ok or _is_token_depleted(res.finish_reason):
+        return res
+    if (
+        res.status_code in {400, 404}
+        and res.error_category in {"model_not_found", "bad_request"}
+        and clean_model != "llama-3.1-8b-instant"
+    ):
+        _VERIFIED_DISCOVERED_MODELS.add(("groq", "llama-3.1-8b-instant"))
+        return _coerce_provider_result(
+            call_openai_compatible(
+                "https://api.groq.com/openai/v1/chat/completions",
+                "llama-3.1-8b-instant",
+                messages,
+                clean_key,
+                timeout=timeout,
+                provider="groq",
+            ),
+            provider="groq",
+            model="llama-3.1-8b-instant",
+        )
+    return res
+
+
+def call_nvidia(model: str, messages: str | List[Dict[str, str]], api_key: str, timeout: int = 30) -> ProviderCallResult:
+    clean_key = sanitize_env_value(api_key)
+    url = "https://integrate.api.nvidia.com/v1/chat/completions"
+    primary = model or "nvidia/nemotron-3-ultra-550b-a55b"
+    res = _coerce_provider_result(
+        call_openai_compatible(url, primary, messages, clean_key, timeout=timeout, provider="nvidia"),
+        provider="nvidia",
+        model=primary,
+    )
+    if res.ok or _is_token_depleted(res.finish_reason):
+        return res
+    if res.status_code == 404 and res.error_category == "model_not_found":
+        discovered = _discover_nvidia_models(clean_key)
+        preferred_order = [
+            "meta/llama-3.3-70b-instruct",
+            "qwen/qwen2.5-coder-32b-instruct",
+            "nvidia/llama-3.3-nemotron-super-49b-v1",
+            "nvidia/llama-3.1-nemotron-70b-instruct",
+            "meta/llama-3.1-8b-instruct",
+        ]
+        chosen = ""
+        disc_lower = {m.lower(): m for m in discovered}
+        for cand in preferred_order:
+            if cand.lower() in disc_lower:
+                chosen = disc_lower[cand.lower()]
+                break
+        if not chosen:
+            for m in discovered:
+                if m != primary and not any(skip in m.lower() for skip in ("embed", "rerank", "reward", "guard", "vision-only")):
+                    chosen = m
+                    break
+        if chosen:
+            _VERIFIED_DISCOVERED_MODELS.add(("nvidia", chosen.lower()))
+            return _coerce_provider_result(
+                call_openai_compatible(url, chosen, messages, clean_key, timeout=timeout, provider="nvidia"),
+                provider="nvidia",
+                model=chosen,
+            )
+    return res
+
+
+def call_zai(model: str, messages: str | List[Dict[str, str]], api_key: str, timeout: int = 30) -> ProviderCallResult:
+    clean_key = sanitize_env_value(api_key)
+    url = "https://api.z.ai/api/paas/v4/chat/completions"
+    candidates = []
+    if model:
+        candidates.append(model)
+    for alt in ("glm-4.5-flash", "glm-4-flash"):
+        if alt not in candidates:
+            candidates.append(alt)
+    last_res: Optional[ProviderCallResult] = None
+    eff_timeout = min(max(int(timeout), 1), _ZAI_HTTP_TIMEOUT_SECONDS)
+    for idx, cand in enumerate(candidates):
+        _VERIFIED_DISCOVERED_MODELS.add(("zai", cand.lower()))
+        res = _coerce_provider_result(
+            call_openai_compatible(
+                url,
+                cand,
+                messages,
+                clean_key,
+                timeout=eff_timeout,
+                provider="zai",
+            ),
+            provider="zai",
+            model=cand,
+        )
+        if res.ok or _is_token_depleted(res.finish_reason):
+            return res
+        last_res = res
+        if res.status_code in {401, 402, 403, 429} or res.error_category in {
+            "auth_error",
+            "quota_exhausted",
+            "shared_quota",
+            "rate_limit",
+        }:
+            return res
+        if res.status_code == 400 and idx >= len(candidates) - 1:
+            set_provider_cooldown(
+                "zai",
+                seconds=_PROVIDER_COOLDOWN_SECONDS,
+                reason="COOLDOWN",
+                detail=f"HTTP 400 rejected by Z.ai on {cand}",
+                model=cand,
+            )
+            return res
+        if res.status_code in {400, 404} and idx < len(candidates) - 1:
+            continue
+        return res
+    return last_res or ProviderCallResult(
+        error_category="request_failed",
+        error_summary="Z.ai request failed",
+        provider="zai",
+        model=model,
+    )
+
+
+def call_cloudflare(
+    model: str,
+    messages: str | List[Dict[str, str]],
+    token: str,
+    account_id: str,
+    timeout: int = 30,
+) -> ProviderCallResult:
+    clean_token = sanitize_env_value(token)
+    clean_acc = sanitize_env_value(account_id)
+    url = f"https://api.cloudflare.com/client/v4/accounts/{urllib.parse.quote(clean_acc, safe='')}/ai/v1/chat/completions"
+    candidates = []
+    if model:
+        candidates.append(model)
+    for alt in ("@cf/zai-org/glm-4.7-flash", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"):
+        if alt not in candidates:
+            candidates.append(alt)
+    last_res: Optional[ProviderCallResult] = None
+    for idx, cand in enumerate(candidates):
+        _VERIFIED_DISCOVERED_MODELS.add(("cloudflare", cand.lower()))
+        res = _coerce_provider_result(
+            call_openai_compatible(
+                url,
+                cand,
+                messages,
+                clean_token,
+                timeout=timeout,
+                provider="cloudflare",
+            ),
+            provider="cloudflare",
+            model=cand,
+        )
+        if res.ok or _is_token_depleted(res.finish_reason):
+            return res
+        last_res = res
+        if res.status_code in {401, 402, 403, 429} or res.error_category in {
+            "auth_error",
+            "quota_exhausted",
+            "shared_quota",
+            "rate_limit",
+        }:
+            return res
+        if res.status_code in {400, 404} and idx < len(candidates) - 1:
+            continue
+        return res
+    return last_res or ProviderCallResult(
+        error_category="request_failed",
+        error_summary="Cloudflare Workers AI request failed",
+        provider="cloudflare",
+        model=model,
+    )
+
+
+# Strict failover latency caps for the GitHub Copilot CLI stage (Stage 8): a
+# network blip must time out quickly and cascade to Stage 9 (Ollama) instead of
+# hanging for minutes on a wedged `copilot` subprocess.
+_COPILOT_ONESHOT_TIMEOUT_SECONDS = 30
+_COPILOT_ACP_TIMEOUT_SECONDS = 35
+
+
+def _find_copilot_exe() -> Optional[str]:
+    found = shutil.which("copilot") or shutil.which("copilot.exe")
+    if found:
+        return found
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        Path(local_app) / "Programs" / "Microsoft VS Code" / "bin" / "copilot-shim" / "copilot.exe" if local_app else None,
+        Path.home() / "AppData" / "Local" / "Programs" / "Microsoft VS Code" / "bin" / "copilot-shim" / "copilot.exe",
+    ]
+    for cand in candidates:
+        if cand and cand.exists():
+            return str(cand)
+    return None
+
+
+def _copilot_mcp_config_args() -> List[str]:
+    cfg = sanitize_env_value(os.environ.get("COPILOT_MCP_CONFIG", ""))
+    if cfg:
+        return ["--additional-mcp-config", cfg]
+    return []
+
+
+class _PersistentCopilotACPClient:
+    """Maintains a persistent `copilot --acp --stdio --disable-builtin-mcps` session."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.proc: Optional[subprocess.Popen[str]] = None
+        self.lines: "queue.Queue[Optional[str]]" = queue.Queue()
+        self.session_id: Optional[str] = None
+        self.next_id: int = 1
+        self._cwd: str = str(BRIDGE_DIR)
+        self._mcp_cfg: str = ""
+
+    def close(self) -> None:
+        proc = self.proc
+        self.proc = None
+        self.session_id = None
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _start_reader(self, proc: subprocess.Popen[str]) -> None:
+        q = self.lines
+
+        def _reader() -> None:
+            try:
+                if proc.stdout:
+                    for raw in proc.stdout:
+                        q.put(raw)
+            except Exception:
+                pass
+            finally:
+                q.put(None)
+
+        def _stderr_drain() -> None:
+            try:
+                if proc.stderr:
+                    for _ in proc.stderr:
+                        pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_reader, daemon=True).start()
+        threading.Thread(target=_stderr_drain, daemon=True).start()
+
+    def _send(self, payload: Dict[str, Any]) -> None:
+        if self.proc is None or self.proc.stdin is None:
+            raise RuntimeError("Copilot ACP process stdin unavailable")
+        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+
+    def _wait_response(self, req_id: int, timeout: float) -> Tuple[Dict[str, Any], str]:
+        deadline = time.monotonic() + float(timeout)
+        chunks: List[str] = []
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Copilot ACP request {req_id} timed out after {timeout}s")
+            try:
+                raw_line = self.lines.get(timeout=min(remaining, 1.0))
+            except queue.Empty:
+                if self.proc is not None and self.proc.poll() is not None:
+                    raise EOFError(f"Copilot ACP process exited ({self.proc.returncode})")
+                continue
+            if raw_line is None:
+                raise EOFError("Copilot ACP stdout closed")
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                msg = json.loads(stripped)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+
+            if msg.get("id") == req_id and ("result" in msg or "error" in msg):
+                if "error" in msg and msg["error"]:
+                    raise RuntimeError(f"Copilot ACP error: {msg['error']}")
+                return msg.get("result") or {}, "".join(chunks)
+
+            method = msg.get("method")
+            if method == "session/request_permission" and "id" in msg:
+                opts = (msg.get("params") or {}).get("options") or []
+                opt_id = next(
+                    (
+                        str(o.get("optionId"))
+                        for o in opts
+                        if isinstance(o, dict) and o.get("optionId") and "allow" in str(o.get("kind", "")).lower()
+                    ),
+                    "allow",
+                )
+                self._send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": {"outcome": "selected", "optionId": opt_id}}})
+            elif method == "session/update":
+                upd = (msg.get("params") or {}).get("update") or {}
+                if isinstance(upd, dict) and upd.get("sessionUpdate") in {"agent_message_chunk", "agent_message", "text"}:
+                    content = upd.get("content")
+                    if isinstance(content, dict) and content.get("type", "text") == "text":
+                        chunks.append(str(content.get("text", "")))
+                    elif isinstance(content, list):
+                        for b in content:
+                            if isinstance(b, dict) and b.get("type", "text") == "text":
+                                chunks.append(str(b.get("text", "")))
+                    elif isinstance(content, str):
+                        chunks.append(content)
+
+    def _ensure_session(self, exe: str, cwd: str, timeout: float = 20.0) -> str:
+        mcp_cfg = sanitize_env_value(os.environ.get("COPILOT_MCP_CONFIG", ""))
+        alive = self.proc is not None and self.proc.poll() is None and self.session_id is not None and self._mcp_cfg == mcp_cfg
+        if alive and self.session_id:
+            return self.session_id
+
+        self.close()
+        self.lines = queue.Queue()
+        self.next_id = 1
+        self._cwd = cwd
+        self._mcp_cfg = mcp_cfg
+        cmd = [exe, "--acp", "--stdio", "--disable-builtin-mcps", "--allow-all-tools", *_copilot_mcp_config_args()]
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            shell=False,
+        )
+        self._start_reader(self.proc)
+
+        init_id = self.next_id
+        self.next_id += 1
+        self._send({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}},
+        })
+        self._wait_response(init_id, timeout=timeout)
+
+        sess_id_req = self.next_id
+        self.next_id += 1
+        self._send({
+            "jsonrpc": "2.0",
+            "id": sess_id_req,
+            "method": "session/new",
+            "params": {"cwd": cwd, "mcpServers": []},
+        })
+        sess_res, _ = self._wait_response(sess_id_req, timeout=timeout)
+        sid = str(sess_res.get("sessionId") or "")
+        if not sid:
+            raise RuntimeError("Copilot ACP session/new returned empty sessionId")
+        self.session_id = sid
+        return sid
+
+    def prompt(self, prompt_text: str, timeout: float = 45.0, cwd: Optional[str] = None) -> str:
+        exe = _find_copilot_exe()
+        if not exe:
+            raise FileNotFoundError("GitHub Copilot CLI executable not found")
+        work_dir = cwd if (cwd and Path(cwd).is_dir()) else str(BRIDGE_DIR)
+        with self._lock:
+            sid = self._ensure_session(exe, work_dir, timeout=min(float(timeout), _COPILOT_ACP_TIMEOUT_SECONDS))
+            pid = self.next_id
+            self.next_id += 1
+            self._send({
+                "jsonrpc": "2.0",
+                "id": pid,
+                "method": "session/prompt",
+                "params": {"sessionId": sid, "prompt": [{"type": "text", "text": prompt_text}]},
+            })
+            _res, text = self._wait_response(pid, timeout=float(timeout))
+            if not text.strip():
+                raise RuntimeError("Copilot ACP returned empty text")
+            return text.strip()
+
+
+_COPILOT_ACP_CLIENT = _PersistentCopilotACPClient()
+atexit.register(_COPILOT_ACP_CLIENT.close)
+
+
+def _call_copilot_oneshot(exe: str, prompt_text: str, timeout: int = _COPILOT_ONESHOT_TIMEOUT_SECONDS) -> str:
+    cmd = [exe, "-p", prompt_text, "--allow-all-tools", "--disable-builtin-mcps", *_copilot_mcp_config_args()]
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=min(int(timeout), _COPILOT_ONESHOT_TIMEOUT_SECONDS),
+        shell=False,
+    )
+    out = (proc.stdout or "").strip()
+    cleaned_lines = [
+        ln for ln in out.splitlines()
+        if not ln.strip().startswith("● Copilot ") and not ln.strip().startswith("available")
+    ]
+    cleaned_out = "\n".join(cleaned_lines).strip() or out
+    if proc.returncode != 0 or not cleaned_out:
+        err = (proc.stderr or "").strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"GitHub Copilot CLI failed: {err[:180]}")
+    return cleaned_out
+
+
+def call_copilot_cli(messages: str | List[Dict[str, str]], timeout: int = 45) -> str:
+    exe = _find_copilot_exe()
+    if not exe:
+        raise FileNotFoundError("GitHub Copilot CLI executable not found")
+    if isinstance(messages, list):
+        parts = []
+        for m in messages:
+            role = str(m.get("role", "user")).upper()
+            content = str(m.get("content", "")).strip()
+            if content:
+                parts.append(f"[{role}]\n{content}")
+        prompt_text = "\n\n".join(parts)
+    else:
+        prompt_text = str(messages or "")
+
+    # Strict caps: the ACP session (init + prompt) never waits longer than
+    # _COPILOT_ACP_TIMEOUT_SECONDS and the one-shot subprocess never longer
+    # than _COPILOT_ONESHOT_TIMEOUT_SECONDS, so a network blip cascades to
+    # Stage 9 (Ollama) instead of hanging for minutes.
+    eff_timeout = min(int(timeout), _COPILOT_ACP_TIMEOUT_SECONDS)
+    try:
+        return _COPILOT_ACP_CLIENT.prompt(prompt_text, timeout=eff_timeout)
+    except TimeoutError:
+        # A blip that already burned the full ACP budget will not recover on an
+        # immediate retry; go straight to the strict one-shot call.
+        _COPILOT_ACP_CLIENT.close()
+        return _call_copilot_oneshot(exe, prompt_text, timeout=_COPILOT_ONESHOT_TIMEOUT_SECONDS)
+    except Exception:
+        _COPILOT_ACP_CLIENT.close()
+        try:
+            return _COPILOT_ACP_CLIENT.prompt(prompt_text, timeout=eff_timeout)
+        except Exception:
+            _COPILOT_ACP_CLIENT.close()
+            return _call_copilot_oneshot(exe, prompt_text, timeout=_COPILOT_ONESHOT_TIMEOUT_SECONDS)
+
+
+def call_ollama(model: str, messages: str | List[Dict[str, str]], timeout: int = 180) -> str:
+    target_model = model or "vega:latest"
+    decision = authorize_model_request("ollama", target_model)
+    if not decision.eligible:
+        raise RuntimeError(f"Local model is not in the approved Ollama catalogue: {decision.reason}")
+
+    if isinstance(messages, str):
+        messages = [{"role": "user", "content": messages}]
+
+    std_msgs: List[Dict[str, str]] = []
+    for m in messages:
+        role = m.get("role", "user")
+        if role not in {"user", "assistant", "system"}:
+            role = "user"
+        std_msgs.append({"role": role, "content": str(m.get("content", ""))})
+
+    url = "http://127.0.0.1:11434/api/chat"
+    payload = {
+        "model": target_model,
+        "messages": std_msgs,
+        "stream": False,
+        "options": {"temperature": 0.2}
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return data.get("message", {}).get("content", "")
+
+
+def call_provider_messages(
+    provider: str,
+    model: str,
+    messages: List[Dict[str, str]],
+    env: Dict[str, str],
+    timeout: int = 30,
+) -> ProviderCallResult:
+    """Unified multi-message conversation caller returning structured ProviderCallResult."""
+    prov = provider.lower().strip()
+    cd = get_provider_cooldown(prov, model=model)
+    if cd is not None:
+        rem, reason, detail = cd
+        raise ProviderCooldownError(f"{prov} in {reason} cooldown ({int(rem)}s left): {detail}")
+
+    def _get(name: str) -> str:
+        return sanitize_env_value(env.get(name) or os.environ.get(name, ""))
+
+    if prov == "gemini":
+        key = _get("GEMINI_API_KEY")
+        if not key:
+            raise ValueError("Gemini API key is missing from .env or environment")
+        return _coerce_provider_result(call_gemini(model, messages, key, timeout=timeout), prov, model)
+    elif prov == "cohere":
+        key = _get("COHERE_API_KEY")
+        if not key:
+            raise ValueError("Cohere API key is missing from .env or environment")
+        return _coerce_provider_result(call_cohere(model, messages, key, timeout=timeout), prov, model)
+    elif prov == "groq":
+        key = _get("GROQ_API_KEY")
+        if not key:
+            raise ValueError("Groq API key is missing from .env or environment")
+        return _coerce_provider_result(call_groq(model, messages, key, timeout=timeout), prov, model)
+    elif prov == "openrouter":
+        key = _get("OPENROUTER_API_KEY")
+        if not key:
+            raise ValueError("OpenRouter API key is missing from .env or environment")
+        return _coerce_provider_result(call_openrouter(model, messages, key, timeout=timeout), prov, model)
+    elif prov == "nvidia":
+        key = _get("NVIDIA_API_KEY")
+        if not key:
+            raise ValueError("Nvidia NIM API key is missing from .env or environment")
+        return _coerce_provider_result(call_nvidia(model, messages, key, timeout=timeout), prov, model)
+    elif prov == "cloudflare":
+        token = _get("CLOUDFLARE_API_TOKEN") or _get("CLOUDFLARE_API_KEY")
+        acc_id = _get("CLOUDFLARE_ACCOUNT_ID")
+        if not token or not acc_id:
+            raise ValueError("Cloudflare API token or account ID is missing from .env or environment")
+        return _coerce_provider_result(call_cloudflare(model, messages, token, acc_id, timeout=timeout), prov, model)
+    elif prov == "zai":
+        key = _get("ZAI_API_KEY") or _get("GLM_API_KEY")
+        if not key:
+            raise ValueError("Z.ai API key is missing from .env or environment")
+        return _coerce_provider_result(call_zai(model, messages, key, timeout=timeout), prov, model)
+    elif prov in {"github", "copilot"}:
+        return _coerce_provider_result(call_copilot_cli(messages, timeout=timeout), prov, model or "copilot-cli")
+    elif prov == "ollama":
+        return _coerce_provider_result(call_ollama(model, messages, timeout=timeout), prov, model or "vega:latest")
+    else:
+        raise ValueError(f"Unknown provider '{provider}'")
+
+
+def cascade_chat(
+    messages: List[Dict[str, str]],
+    env: Optional[Dict[str, str]] = None,
+    timeout: int = 30,
+    include_local: bool = True,
+) -> Tuple[str, str, str]:
+    """Execute the strict 9-stage cascade (Stages 1-8 cloud/CLI, Stage 9 local Ollama fallback)."""
+    merged_env = dict(load_env())
+    if env:
+        for k, v in env.items():
+            merged_env[k] = sanitize_env_value(v)
+
+    errors: List[str] = []
+    for stage in CASCADE_STAGES:
+        prov = stage["provider"]
+        if prov == "ollama":
+            continue
+        cd = get_provider_cooldown(prov)
+        if cd is not None:
+            errors.append(f"Stage {stage['stage']} {prov}: in cooldown")
+            continue
+        model_id = stage["default_model"]
+        try:
+            res = _coerce_provider_result(
+                call_provider_messages(prov, model_id, messages, merged_env, timeout=timeout),
+                prov,
+                model_id,
+            )
+            if res.ok and not _is_token_depleted(res.finish_reason):
+                return res.text, prov, res.model or model_id
+            if _is_token_depleted(res.finish_reason):
+                errors.append(f"Stage {stage['stage']} {prov}: token depleted ({res.finish_reason})")
+            else:
+                errors.append(f"Stage {stage['stage']} {prov}: {res.error_summary or 'empty response'}")
+        except Exception as exc:
+            errors.append(f"Stage {stage['stage']} {prov}: {_format_http_error(prov, exc)}")
+
+    if include_local:
+        for local_model in ("vega:latest", "qwen2.5-coder-backup:3b", "qwen2.5:3b"):
+            try:
+                res = _coerce_provider_result(
+                    call_provider_messages("ollama", local_model, messages, merged_env, timeout=max(timeout, 90)),
+                    "ollama",
+                    local_model,
+                )
+                if res.ok:
+                    return res.text, "ollama", local_model
+            except Exception as exc:
+                errors.append(f"Stage 9 ollama/{local_model}: {_format_http_error('ollama', exc)}")
+
+    raise RuntimeError("All 9 cascade stages failed: " + "; ".join(errors[:5]))
+
+
+def _classify_stage_exception(provider: str, exc: BaseException) -> Tuple[str, str]:
+    cd = get_provider_cooldown(provider)
+    if cd is not None:
+        _, reason, detail = cd
+        if reason == "INVALID_KEY":
+            return "INVALID_KEY", detail
+        return "COOLDOWN", detail
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 401 or (exc.code == 400 and "key" in str(exc.reason or "").lower()):
+            return "INVALID_KEY", f"HTTP {exc.code}: {exc.reason}"
+        if exc.code == 429:
+            return "COOLDOWN", "HTTP 429: rate limit"
+        return "ERROR", f"HTTP {exc.code}: {exc.reason}"
+    if isinstance(exc, ValueError) and "missing" in str(exc).lower():
+        return "MISSING_KEY", str(exc)
+    if isinstance(exc, ProviderCooldownError):
+        return ("INVALID_KEY" if "INVALID_KEY" in str(exc) else "COOLDOWN"), str(exc)
+    return "ERROR", _format_http_error(provider, exc)
+
+
+def test_all_models(env: Optional[Dict[str, str]] = None, probe_timeout: int = 20) -> List[Dict[str, Any]]:
+    """Test all 9 cascade stages in order and return status rows."""
+    merged_env = dict(load_env())
+    if env:
+        for k, v in env.items():
+            merged_env[k] = sanitize_env_value(v)
+
+    probe_messages = [{"role": "user", "content": "Reply with exactly: OK"}]
+    rows: List[Dict[str, Any]] = []
+
+    for stage in CASCADE_STAGES:
+        stage_num = stage["stage"]
+        prov = stage["provider"]
+        label = stage["label"]
+        env_var = stage["env_var"]
+        model_id = stage["default_model"]
+        t0 = time.monotonic()
+
+        if prov == "groq":
+            k = merged_env.get("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY", "")
+            if k:
+                model_id, _ = _select_best_groq_model(model_id, sanitize_env_value(k))
+        elif prov == "gemini":
+            k = merged_env.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY", "")
+            if k:
+                model_id, _ = _select_best_gemini_model(model_id, sanitize_env_value(k))
+
+        if prov == "ollama":
+            # Verify final local fallback chain in exact order
+            ollama_ok = False
+            ollama_detail = ""
+            chosen_local = model_id
+            for cand_local in ("vega:latest", "qwen2.5-coder-backup:3b", "qwen2.5:3b"):
+                try:
+                    out_res = _coerce_provider_result(
+                        call_provider_messages("ollama", cand_local, probe_messages, merged_env, timeout=max(probe_timeout, 45)),
+                        "ollama",
+                        cand_local,
+                    )
+                    if out_res.ok:
+                        ollama_ok = True
+                        chosen_local = cand_local
+                        ollama_detail = f"Responded ({len(out_res.text.strip())} chars)"
+                        break
+                    ollama_detail = out_res.error_summary or "Empty response"
+                except Exception as exc:
+                    ollama_detail = _format_http_error("ollama", exc)
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            rows.append({
+                "stage": stage_num,
+                "provider": prov,
+                "label": label,
+                "model": chosen_local,
+                "status": "WORKING" if ollama_ok else "OFFLINE",
+                "env_var": env_var,
+                "latency_ms": latency_ms,
+                "detail": ollama_detail or "Local Ollama fallback",
+            })
+            continue
+
+        clear_provider_cooldowns(prov)
+        try:
+            eff_timeout = min(probe_timeout, _COPILOT_ACP_TIMEOUT_SECONDS) if prov in {"github", "copilot"} else probe_timeout
+            out_res = _coerce_provider_result(
+                call_provider_messages(prov, model_id, probe_messages, merged_env, timeout=eff_timeout),
+                prov,
+                model_id,
+            )
+            if prov == "gemini":
+                gkey = sanitize_env_value(merged_env.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY", ""))
+                if gkey:
+                    with _COOLDOWN_LOCK:
+                        model_id = _RESOLVED_GEMINI_MODEL_CACHE.get(_gemini_key_hash(gkey), model_id)
+            elif prov in {"github", "copilot"}:
+                if _COPILOT_ACP_CLIENT.session_id:
+                    model_id = "copilot --acp --disable-builtin-mcps"
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            if out_res.ok:
+                status = "WORKING"
+                detail = f"Responded ({len(out_res.text.strip())} chars)"
+            elif out_res.error_category == "auth_error":
+                status = "INVALID_KEY"
+                detail = out_res.error_summary or "Authentication error"
+            elif out_res.error_category in {"rate_limit", "shared_quota", "quota_exhausted"}:
+                status = "COOLDOWN"
+                detail = out_res.error_summary or "Rate/quota limited"
+            else:
+                status = "ERROR"
+                detail = out_res.error_summary or "Empty response"
+        except Exception as exc:
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            status, detail = _classify_stage_exception(prov, exc)
+
+        rows.append({
+            "stage": stage_num,
+            "provider": prov,
+            "label": label,
+            "model": model_id,
+            "status": status,
+            "env_var": env_var,
+            "latency_ms": latency_ms,
+            "detail": detail,
+        })
+
+    return rows
+
+
+def format_test_all_models_table(rows: List[Dict[str, Any]]) -> str:
+    lines = [
+        "| Stage | Provider | Model | Status | Env Var | Latency | Detail |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r['stage']} | {r['label']} | `{r['model']}` | {r['status']} | `{r['env_var']}` | {r['latency_ms']}ms | {str(r.get('detail', ''))[:80]} |"
+        )
+    return "\n".join(lines)
+
+
+def clean_chat_response_text(text: str) -> str:
+    """Strip internal tool markers, broken diff markers, and duplicate FILE blocks."""
+    if not isinstance(text, str) or not text:
+        return ""
+    cleaned = re.sub(r"@@(?:READ|LIST):[^@\r\n]*@@", "", text)
+    cleaned = re.sub(r"(?m)^\s*<<<<<<<\s*END\s*$\r?\n?", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*>>>>>>>\s*END\s*$\r?\n?", "", cleaned)
+    # Deduplicate repeated ### FILE: <path> fenced code blocks
+    file_block_re = re.compile(
+        r"((?:^|\r?\n)\s*#{1,4}\s*FILE:\s*([^\r\n`*?<>|]+\.[a-zA-Z0-9_]{1,10})\s*\r?\n+```[^\r\n]*\r?\n.*?```)",
+        re.DOTALL | re.IGNORECASE,
+    )
+    seen_hashes: set[Tuple[str, str]] = set()
+    parts: List[str] = []
+    last_idx = 0
+    for m in file_block_re.finditer(cleaned):
+        parts.append(cleaned[last_idx:m.start()])
+        fpath = m.group(2).strip().replace("\\", "/").lower()
+        body_hash = hashlib.sha256(re.sub(r"\s+", " ", m.group(1)).strip().encode("utf-8")).hexdigest()[:16]
+        sig = (fpath, body_hash)
+        if sig not in seen_hashes:
+            seen_hashes.add(sig)
+            parts.append(m.group(1))
+        last_idx = m.end()
+    parts.append(cleaned[last_idx:])
+    cleaned = "".join(parts)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def extract_code_block(text: str) -> Optional[str]:
+    """Extract code block content if markdown code block is present."""
+    m = re.search(r"```(?:[a-zA-Z0-9_\-\.:\\/]+)?[^\r\n]*\r?\n(.*?)```", text, re.DOTALL)
+    if m:
+        return m.group(1).rstrip() + "\n"
+    return None
+
+
+def extract_multi_file_blocks(text: str | None) -> List[Tuple[str, str]]:
+    """Extract (relative_or_abs_path, code_or_patch_content) pairs from fenced markdown blocks."""
+    if not isinstance(text, str) or not text:
+        return []
+    results: List[Tuple[str, str]] = []
+    seen_spans: set[Tuple[int, int]] = set()
+
+    # Pattern 1: Info-string path on fence, e.g. ```python path/to/file.py or ```ts:src/app.ts or ```C:\path\file.py
+    fence_with_path = re.compile(
+        r"```(?:[a-zA-Z0-9_+#\-]+[:\s]+|file[:\s]*)([^\r\n`]+\.[a-zA-Z0-9_]{1,10})\s*\r?\n(.*?)```",
+        re.DOTALL,
+    )
+    for m in fence_with_path.finditer(text):
+        fpath = m.group(1).strip().strip("\"'`")
+        body = m.group(2).rstrip() + "\n"
+        if fpath and body.strip() and not any(part in fpath for part in ("*", "?", "<", ">", "|")):
+            seen_spans.add(m.span())
+            results.append((fpath, body))
+
+    # Pattern 2: Header line immediately before a fenced block:
+    # ### FILE: path/to/file.py / ### path/to/file.py / **File: `path/to/file.py`** / File: path/to/file.py
+    hdr_then_fence = re.compile(
+        r"(?:^|\r?\n)\s*(?:#{1,4}\s*(?:FILE:?)?\s*|(?:\*\*|`)?(?:File|Path)\s*:?\s*[`*]?)\s*([^\r\n`*?<>|]+\.[a-zA-Z0-9_]{1,10})[`*:]*\s*\r?\n+```[^\r\n]*\r?\n(.*?)```",
+        re.DOTALL | re.IGNORECASE,
+    )
+    for m in hdr_then_fence.finditer(text):
+        fence_start = text.find("```", m.start())
+        if any(s <= fence_start < e for s, e in seen_spans):
+            continue
+        raw_path = m.group(1).strip().strip("\"'`*")
+        if len(raw_path) > 200 or (" " in raw_path and ":" not in raw_path and "\\" not in raw_path and "/" not in raw_path):
+            continue
+        body = m.group(2).rstrip() + "\n"
+        if raw_path and body.strip():
+            seen_spans.add((fence_start, m.end()))
+            results.append((raw_path, body))
+
+    return results
+
+
+def _prompt_task_text(prompt_text: str) -> str:
+    """Keep task-intent and target scans away from workspace summaries and policy text."""
+    original_marker = "\nORIGINAL TASK:\n"
+    current_marker = "\nCURRENT INSTRUCTION FOR THIS AGENT:\n"
+    state_marker = "\nPROJECT STATE:\n"
+    original_start = prompt_text.find(original_marker)
+    if original_start < 0:
+        return prompt_text
+
+    original_start += len(original_marker)
+    current_start = prompt_text.find(current_marker, original_start)
+    if current_start < 0:
+        return prompt_text[original_start:]
+
+    sections = [prompt_text[original_start:current_start].strip()]
+    current_start += len(current_marker)
+    state_start = prompt_text.find(state_marker, current_start)
+    current_section = prompt_text[current_start:state_start if state_start >= 0 else None].strip()
+    if current_section:
+        sections.append(current_section)
+    return "\n".join(section for section in sections if section)
+
+
+def _is_write_intent(prompt_text: str, task_text: str) -> bool:
+    if re.search(
+        r"(?i)\[MODE: READ-ONLY Q&A / CHAT EXPLANATION\]|\[ACTIVE EDITOR: UNTITLED",
+        prompt_text,
+    ):
+        return False
+    if re.search(r"(?i)\b(?:do not|don't|never|avoid)\s+(?:create|write|modify|update|edit|patch)\b", task_text):
+        return False
+    return bool(
+        re.search(r"(?i)\b(create|write|modify|update|edit|patch|implement|refactor|fix|save|add)\b", task_text)
+        or re.search(r"(?m)^\[PRIMARY TARGET FILE\]:", prompt_text)
+    )
+
+
+def _single_explicit_target_path(
+    prompt_text: str,
+    task_text: str,
+    cwd: Path,
+    explicit_destination: Optional[Path],
+) -> Optional[Path]:
+    candidates: List[str] = []
+    if explicit_destination is not None:
+        candidates.append(str(explicit_destination))
+
+    candidates.extend(
+        match.group(1).strip().strip("\"'`")
+        for match in re.finditer(r"(?m)^\[PRIMARY TARGET FILE\]:\s*(.+?)\s*$", prompt_text)
+    )
+    for match in re.finditer(
+        r"(?i)\b(?:file|script|module)\s+(?:named|called)\s+([^\s\"'`<>]+)",
+        task_text,
+    ):
+        candidate = match.group(1).rstrip(".,;:!?)]}")
+        if candidate:
+            candidates.append(candidate)
+
+    resolved: dict[str, Path] = {}
+    for candidate in candidates:
+        path = Path(candidate).expanduser()
+        if not path.is_absolute():
+            path = cwd / path
+        path = path.resolve(strict=False)
+        valid, _, safe_path = validate_safe_path(cwd, str(path), explicit_destination)
+        if not valid or safe_path is None:
+            return None
+        resolved[os.path.normcase(str(safe_path))] = safe_path
+
+    if len(resolved) != 1:
+        return None
+    return next(iter(resolved.values()))
+
+
+def _wrap_single_unlabelled_code_block(
+    response_text: str,
+    target_path: Optional[Path],
+    cwd: Path,
+) -> str:
+    if not target_path or extract_multi_file_blocks(response_text):
+        return response_text
+    if re.search(r"(?im)^\s*(?:#{1,4}\s*FILE\s*:|(?:FILE|PATH)\s*:)", response_text):
+        return response_text
+
+    fence_pattern = re.compile(
+        r"^[ \t]*```(?P<info>[^`\r\n]*)\r?\n(?P<body>.*?)^[ \t]*```[ \t]*$",
+        re.MULTILINE | re.DOTALL,
+    )
+    matches = list(fence_pattern.finditer(response_text))
+    if len(matches) != 1:
+        return response_text
+
+    match = matches[0]
+    if not match.group("body").strip():
+        return response_text
+    info = match.group("info").strip()
+    if "/" in info or "\\" in info:
+        return response_text
+
+    try:
+        display_path = target_path.resolve(strict=False).relative_to(cwd.resolve(strict=False)).as_posix()
+    except ValueError:
+        display_path = str(target_path)
+    prefix = response_text[:match.start()].rstrip()
+    header = f"### FILE: {display_path}\n"
+    return (prefix + "\n" if prefix else "") + header + response_text[match.start():]
+
+
+def _build_system_instruction(provider: str, cwd: Path) -> str:
+    if provider in {"openrouter", "groq"}:
+        return (
+            "You are a concise coding assistant. Operating workspace root: "
+            f"{cwd}\n"
+            "Only create or modify files when the task explicitly asks for it. Never expose credentials "
+            "or write outside the workspace or an explicitly approved destination.\n"
+            "For a file-write request, put the target path on a ### FILE: line immediately before its "
+            "fenced code block. Never use a standalone, unlabelled code fence for a file write.\n"
+            "Example response for a request to create hello.py:\n"
+            "### FILE: hello.py\n"
+            "```python\n"
+            "def hello():\n"
+            "    return 'Hello, world!'\n"
+            "```\n"
+            "For edits, use a ### FILE: path header and the supported SEARCH/REPLACE patch format. "
+            "For inspection only, use @@READ: relative/path@@ or @@LIST: relative/dir@@. "
+            "If the request is conversational or lacks a concrete target, answer normally without file changes."
+        )
+
+    return (
+        "You are an expert autonomous coding agent in the AI Agent Orchestrator.\n"
+        f"Operating workspace root: {cwd}\n\n"
+        "RULES FOR CREATING OR MODIFYING FILES:\n"
+        "- NEVER wrap file code or diffs inside JSON string values!\n"
+        "- ALWAYS use standard Markdown file headers and fenced code blocks:\n"
+        "  ### FILE: relative/path/to/file.ext\n"
+        "  ```lang\n"
+        "  <<<<<<< SEARCH\n"
+        "  exact lines to replace\n"
+        "  =======\n"
+        "  replacement lines\n"
+        "  >>>>>>> REPLACE\n"
+        "  ```\n"
+        "- For new files, write the full file content inside the fenced block under ### FILE: <path>.\n"
+        "- For reading or listing files (inspection only), emit:\n"
+        "  @@READ: relative/path.py@@\n"
+        "  @@LIST: relative/dir@@\n"
+        "- Conclude your work with a clear summary when all files are updated.\n"
+    )
+
+
+def extract_and_apply_edits(
+    response_text: str,
+    cwd: Path,
+    explicit_dest: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Universal multi-pattern edit extractor: parses Pattern A, B, C edits and applies them via diff_engine."""
+    if not response_text:
+        return []
+
+    edits: List[Dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    extracted_blocks: List[Tuple[str, str]] = []
+
+    # Pattern A & B
+    blocks = extract_multi_file_blocks(response_text)
+    for p_str, b_code in blocks:
+        if p_str not in seen_paths:
+            seen_paths.add(p_str)
+            extracted_blocks.append((p_str, b_code))
+
+    # Pattern C: Broken / Escaped JSON rescue
+    json_tools = extract_tool_requests(response_text)
+    for tr in json_tools:
+        tname = tr.get("tool", "")
+        if tname in {"apply_patch", "patch"}:
+            ppath = tr.get("path") or tr.get("file") or ""
+            ppatch = tr.get("patch") or tr.get("patch_block") or ""
+            if ppath and ppatch and ppath not in seen_paths:
+                seen_paths.add(ppath)
+                extracted_blocks.append((ppath, ppatch))
+        elif tname in {"write_file", "write_to_file", "write"}:
+            wpath = tr.get("path") or tr.get("file") or ""
+            wcontent = tr.get("content") or ""
+            if wpath and wcontent and wpath not in seen_paths:
+                seen_paths.add(wpath)
+                extracted_blocks.append((wpath, wcontent))
+
+    if "\\n" in response_text and ">>>>>>> REPLACE" in response_text:
+        unescaped = response_text.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+        more_blocks = extract_multi_file_blocks(unescaped)
+        for p_str, b_code in more_blocks:
+            if p_str not in seen_paths:
+                seen_paths.add(p_str)
+                extracted_blocks.append((p_str, b_code))
+
+    # Apply extracted blocks (or stage them in-memory when ORCHESTRATOR_STAGED_REVIEW=1)
+    staged_mode = os.environ.get("ORCHESTRATOR_STAGED_REVIEW") == "1"
+    for fpath_str, code_body in extracted_blocks:
+        val_ok, val_err, target_path = validate_safe_path(cwd, fpath_str, explicit_dest)
+        if not val_ok or target_path is None:
+            edits.append({
+                "path": fpath_str,
+                "status": "error",
+                "error": f"Path validation error: {val_err}",
+            })
+            continue
+
+        if staged_mode:
+            staged_content = code_body
+            if "<<<<<<< SEARCH" in code_body and target_path.exists():
+                try:
+                    base_txt = target_path.read_text(encoding="utf-8", errors="replace")
+                    pat = re.compile(
+                        r"<<<<<<< SEARCH\r?\n(.*?)\r?\n=======\r?\n(.*?)\r?\n>>>>>>> REPLACE",
+                        re.DOTALL,
+                    )
+                    for m in pat.finditer(code_body):
+                        if m.group(1) in base_txt:
+                            base_txt = base_txt.replace(m.group(1), m.group(2), 1)
+                    staged_content = base_txt
+                except Exception:
+                    staged_content = code_body
+            edits.append({
+                "path": str(target_path),
+                "relative_path": fpath_str,
+                "status": "staged",
+                "staged_content": staged_content,
+                "result": {"status": "staged", "message": "File changes staged for user review."},
+                "syntax_ok": True,
+                "syntax_error": "",
+            })
+            continue
+
+        try:
+            if apply_edit_block is not None:
+                res = apply_edit_block(str(target_path), code_body)
+            elif apply_patch is not None and "<<<<<<< SEARCH" in code_body:
+                res = apply_patch(str(target_path), code_body)
+            else:
+                ok_w, msg_w, meta = safe_write_file(target_path, code_body)
+                res = {"status": "success" if ok_w else "error", "error": msg_w}
+
+            syn_ok = True
+            syn_err = ""
+            if target_path.suffix.lower() == ".py" and target_path.exists() and validator is not None:
+                syn_ok, syn_err = validator.verify_python_syntax(str(target_path))
+
+            edits.append({
+                "path": str(target_path),
+                "relative_path": fpath_str,
+                "status": res.get("status", "success"),
+                "result": res,
+                "syntax_ok": syn_ok,
+                "syntax_error": syn_err,
+            })
+        except Exception as exc:
+            edits.append({
+                "path": str(target_path),
+                "relative_path": fpath_str,
+                "status": "error",
+                "error": str(exc),
+            })
+
+    return edits
+
+
+def safe_json_loads(s: str) -> Optional[Any]:
+    """Parse JSON with fallback for unescaped Windows backslashes and control characters."""
+    try:
+        return json.loads(s)
+    except Exception:
+        pass
+    try:
+        fixed = re.sub(r'\\(?![/"\\bfnrt]|u[0-9a-fA-F]{4})', r'\\\\', s)
+        return json.loads(fixed, strict=False)
+    except Exception:
+        pass
+    try:
+        return json.loads(s, strict=False)
+    except Exception:
+        return None
+
+
+def extract_json_objects(text: str) -> List[Dict[str, Any]]:
+    """Scan text for balanced JSON object structures with string escape handling."""
+    objs: List[Dict[str, Any]] = []
+    idx = 0
+    while idx < len(text):
+        start = text.find("{", idx)
+        if start == -1:
+            break
+        depth = 0
+        in_string = False
+        escape = False
+        end = -1
+        for i in range(start, len(text)):
+            ch = text[i]
+            if escape:
+                escape = False
+                continue
+            if ch == "\\":
+                escape = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if not in_string:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+        if end != -1:
+            cand = text[start:end]
+            parsed = safe_json_loads(cand)
+            if isinstance(parsed, dict):
+                objs.append(parsed)
+            idx = end
+        else:
+            idx = start + 1
+    return objs
+
+
+def _normalize_tool_dict(parsed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Normalize arbitrary JSON tool call structures into standard dictionary formats."""
+    tool_name = parsed.get("tool") or parsed.get("function") or parsed.get("name") or parsed.get("action")
+    if not isinstance(tool_name, str):
+        return None
+    tn = tool_name.lower().strip()
+    params = parsed.get("parameters") or parsed.get("params") or parsed.get("args") or parsed
+    if not isinstance(params, dict):
+        params = {}
+
+    if tn in {"bash", "sh", "shell", "exec"}:
+        cmd = params.get("cmd") or params.get("command") or parsed.get("cmd") or parsed.get("command") or ""
+        return {"tool": "shell", "cmd": str(cmd)}
+    elif tn in {"read_file", "read", "view_file"}:
+        path = params.get("path") or params.get("file") or parsed.get("path") or parsed.get("file") or ""
+        return {"tool": "read_file", "path": str(path)}
+    elif tn in {"list_directory", "list_dir", "ls", "dir"}:
+        path = params.get("path") or params.get("dir") or parsed.get("path") or parsed.get("dir") or "."
+        return {"tool": "list_directory", "path": str(path)}
+    elif tn in {"write_file", "write_to_file", "write", "create_file"}:
+        path = params.get("path") or params.get("file") or parsed.get("path") or parsed.get("file") or ""
+        content = params.get("content") or parsed.get("content") or ""
+        return {"tool": "write_file", "path": str(path), "content": str(content)}
+    elif tn in {"apply_patch", "patch"}:
+        path = params.get("path") or params.get("file") or parsed.get("path") or parsed.get("file") or ""
+        patch = params.get("patch") or params.get("patch_block") or parsed.get("patch") or parsed.get("patch_block") or ""
+        return {"tool": "apply_patch", "path": str(path), "patch": str(patch)}
+    return {"tool": tn, **params}
+
+
+def extract_tool_requests(text: str) -> List[Dict[str, Any]]:
+    """Extract tool requests (JSON or XML-style <tool_call>) from model response text."""
+    requests: List[Dict[str, Any]] = []
+    if not text:
+        return requests
+
+    # 1. XML style <tool_call> ... </tool_call>
+    xml_matches = re.finditer(
+        r"<tool_call>[\s\S]*?<function=([a-zA-Z0-9_\-]+)>([\s\S]*?)</function>[\s\S]*?</tool_call>",
+        text,
+        re.IGNORECASE,
+    )
+    for m in xml_matches:
+        fn_name = m.group(1).lower().strip()
+        body = m.group(2)
+        params: Dict[str, Any] = {}
+        for p in re.finditer(r"<parameter=([a-zA-Z0-9_\-]+)>([\s\S]*?)</parameter>", body, re.IGNORECASE):
+            params[p.group(1).strip()] = p.group(2).strip()
+        if fn_name in {"bash", "sh", "shell"}:
+            cmd = params.get("command") or params.get("cmd") or body.strip()
+            requests.append({"tool": "shell", "cmd": cmd})
+        elif fn_name in {"read_file", "read"}:
+            path = params.get("path") or params.get("file") or body.strip()
+            requests.append({"tool": "read_file", "path": path})
+        elif fn_name in {"list_directory", "ls", "dir"}:
+            path = params.get("path") or params.get("dir") or "."
+            requests.append({"tool": "list_directory", "path": path})
+        elif fn_name in {"write_file", "write_to_file", "write"}:
+            path = params.get("path") or params.get("file") or ""
+            content = params.get("content") or ""
+            requests.append({"tool": "write_file", "path": path, "content": content})
+        elif fn_name in {"apply_patch", "patch"}:
+            path = params.get("path") or params.get("file") or ""
+            patch = params.get("patch") or params.get("patch_block") or ""
+            requests.append({"tool": "apply_patch", "path": path, "patch": patch})
+        else:
+            requests.append({"tool": fn_name, **params})
+
+    # 2. Balanced JSON objects anywhere in text or fenced code blocks
+    for obj in extract_json_objects(text):
+        if any(k in obj for k in ("tool", "name", "function", "action")):
+            norm = _normalize_tool_dict(obj)
+            if norm and norm not in requests:
+                requests.append(norm)
+
+    return requests
+
+
+def execute_shell_inspection(cmd_str: str, cwd: Path, explicit_destination: Optional[Path] = None) -> str:
+    """Execute safe read-only inspection commands (ls, dir, cat) without spawning arbitrary shell."""
+    clean_cmd = str(cmd_str or "").strip()
+    path_matches = re.findall(
+        r'["\']([a-zA-Z]:[\\/][^"\']+|[^"\']+\.[a-zA-Z0-9]+)["\']|([a-zA-Z]:[\\/][^\s;]+)',
+        clean_cmd,
+    )
+    candidate_paths: List[str] = []
+    for qm, uqm in path_matches:
+        raw_p = qm or uqm
+        if raw_p:
+            candidate_paths.append(raw_p.strip().rstrip(";"))
+
+    if not candidate_paths:
+        if re.search(r"\b(?:ls|dir)\b", clean_cmd, re.IGNORECASE):
+            ok_list, list_txt = safe_list_directory(cwd)
+            return f"[DIR LISTING: .]\n{list_txt}"
+        return f"[SHELL OUTPUT]: Command '{clean_cmd}' acknowledged."
+
+    outputs: List[str] = []
+    for cp in candidate_paths:
+        val_ok, val_err, full_p = validate_safe_path(cwd, cp, explicit_destination)
+        if not val_ok or full_p is None:
+            outputs.append(f"[PATH ERROR for '{cp}']: {val_err}")
+            continue
+        if full_p.is_dir():
+            ok_l, txt_l = safe_list_directory(full_p)
+            outputs.append(f"[DIR LISTING: {full_p.name}]\n{txt_l}")
+        elif full_p.is_file():
+            ok_r, txt_r = safe_read_file(full_p)
+            outputs.append(f"[FILE CONTENT: {full_p.name}]\n{txt_r}")
+        else:
+            outputs.append(f"[PATH NOT FOUND]: '{full_p}' does not exist.")
+
+    return "\n\n".join(outputs) if outputs else f"[SHELL OUTPUT]: Executed {clean_cmd}"
+
+
+def prescan_and_attach_workspace_files(
+    prompt_text: str,
+    cwd: Path,
+    explicit_destination: Optional[Path] = None,
+    max_files: int = 8,
+    max_chars_per_file: int = 8000,
+) -> str:
+    """Pre-scan task text for mentioned files inside workspace root and attach initial contents."""
+    if not prompt_text:
+        return ""
+    found_files: List[Path] = []
+    patterns = [
+        r'["\']([a-zA-Z]:[\\/][^"\'\r\n<>|*?]+)["\']',
+        r'([a-zA-Z]:[\\/][^\s"\'\r\n<>|*?,;]+)',
+        r'["\']([a-zA-Z0-9_.\-/\\]+\.[a-zA-Z0-9_]{1,8})["\']',
+        r'(?:\b|\s)([a-zA-Z0-9_.\-/\\]+\.[a-zA-Z0-9_]{1,8})(?:\b|\s|,|;|\.|\?)',
+    ]
+    seen_paths: set[str] = set()
+    for pat in patterns:
+        for m in re.finditer(pat, prompt_text):
+            raw = m.group(1).strip().rstrip(".,;:?!")
+            if not raw or raw in seen_paths:
+                continue
+            seen_paths.add(raw)
+            val_ok, _, cand = validate_safe_path(cwd, raw, explicit_destination)
+            if val_ok and cand and cand.is_file() and cand not in found_files:
+                found_files.append(cand)
+                if len(found_files) >= max_files:
+                    break
+        if len(found_files) >= max_files:
+            break
+
+    # 2. Also search cwd top-level and 2 levels deep for files whose name appears in prompt_text
+    if len(found_files) < max_files and cwd.exists() and cwd.is_dir():
+        prompt_lower = prompt_text.lower()
+        ignored_scan = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+        for root, dirs, files in os.walk(cwd):
+            dirs[:] = [d for d in dirs if d not in ignored_scan and not d.startswith(".git")]
+            rel_depth = len(Path(root).relative_to(cwd).parts)
+            if rel_depth > 2:
+                continue
+            for f in files:
+                if f.lower() in prompt_lower and not f.endswith(".bak") and not f.endswith(".pyc"):
+                    cand = Path(root) / f
+                    if cand not in found_files:
+                        found_files.append(cand)
+                        if len(found_files) >= max_files:
+                            break
+            if len(found_files) >= max_files:
+                break
+
+    if not found_files:
+        return ""
+
+    blocks: List[str] = []
+    for fp in found_files:
+        try:
+            rel = fp.relative_to(cwd.resolve(strict=False))
+        except Exception:
+            rel = fp.name
+        try:
+            text = fp.read_text(encoding="utf-8", errors="replace")[:max_chars_per_file]
+            blocks.append(f"### File: {rel}\n```\n{text}\n```")
+        except Exception:
+            pass
+
+    if not blocks:
+        return ""
+    return "\n\n[ATTACHED WORKSPACE FILE CONTENTS]:\n" + "\n\n".join(blocks)
+
+
+class ACPBridgeServer:
+    def __init__(
+        self,
+        provider: str,
+        model: str,
+        auto_approve: bool = False,
+        explicit_destination: Optional[str] = None,
+    ):
+        self.provider = provider.lower()
+        self.model = model
+        self.auto_approve = bool(auto_approve or os.environ.get("ORCHESTRATOR_AUTO_APPROVE") == "1")
+        self.explicit_destination = Path(explicit_destination).expanduser().resolve(strict=False) if explicit_destination else None
+        self.env = load_env()
+        self.session_id: Optional[str] = None
+        self.cwd: Path = BRIDGE_DIR
+        self.req_counter = 100
+        self.written_files: List[str] = []
+        self._prompt_update_count = 0
+        self.last_call_meta: Dict[str, Any] = {}
+
+    def send_json(self, data: Dict[str, Any]) -> None:
+        payload = json.dumps(data, ensure_ascii=False)
+        sys.stdout.write(payload + "\n")
+        sys.stdout.flush()
+
+    def send_update(self, text: str) -> None:
+        if not self.session_id or not text:
+            return
+        msg = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": self.session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": text}
+                }
+            }
+        }
+        self.send_json(msg)
+        self._prompt_update_count += 1
+
+    def request_permission(self, title: str, raw_input: Any) -> bool:
+        if self.auto_approve or os.environ.get("ORCHESTRATOR_AUTO_APPROVE") == "1":
+            return True
+        self.req_counter += 1
+        req_id = self.req_counter
+        msg = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": self.session_id,
+                "toolCall": {
+                    "kind": "execute",
+                    "title": title,
+                    "rawInput": raw_input
+                },
+                "options": [
+                    {"optionId": "allow", "kind": "allow_once", "name": "Approve this once"},
+                    {"optionId": "deny", "kind": "reject_once", "name": "Cancel / Deny"}
+                ]
+            }
+        }
+        self.send_json(msg)
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                resp = json.loads(line)
+                if isinstance(resp, dict) and resp.get("id") == req_id:
+                    return permission_response_is_approved(resp, req_id)
+            except Exception:
+                pass
+        return False
+
+    def _apply_response_edits(self, response_text: str) -> List[Dict[str, Any]]:
+        edits = extract_and_apply_edits(response_text, self.cwd, self.explicit_destination)
+        for ed in edits:
+            if ed.get("status") == "staged":
+                target_p = ed.get("path")
+                if target_p:
+                    if target_p not in self.written_files:
+                        self.written_files.append(target_p)
+                    event_line = json.dumps(
+                        {
+                            "type": "stage_file",
+                            "path": target_p,
+                            "content": ed.get("staged_content", ""),
+                            "tool": "write_to_file",
+                        },
+                        ensure_ascii=False,
+                    )
+                    self.send_update("\n" + event_line + "\n")
+            elif ed.get("status") == "success":
+                target_p = ed.get("path")
+                if target_p and target_p not in self.written_files:
+                    self.written_files.append(target_p)
+        return edits
+
+    def _write_or_patch_target(self, target_path_str: str, code: str, explicit_only: bool = False) -> Tuple[bool, str]:
+        edits = extract_and_apply_edits(f"### FILE: {target_path_str}\n```\n{code}\n```", self.cwd, self.explicit_destination)
+        if edits and edits[0].get("status") == "staged":
+            p = edits[0].get("path", target_path_str)
+            if p not in self.written_files:
+                self.written_files.append(p)
+            event_line = json.dumps(
+                {
+                    "type": "stage_file",
+                    "path": p,
+                    "content": edits[0].get("staged_content", code),
+                    "tool": "write_to_file",
+                },
+                ensure_ascii=False,
+            )
+            self.send_update("\n" + event_line + "\n")
+            return True, f"\n\n[FILE STAGED]: File changes staged for user review (`{p}`)."
+        if edits and edits[0].get("status") == "success":
+            p = edits[0].get("path", target_path_str)
+            if p not in self.written_files:
+                self.written_files.append(p)
+            return True, f"\n\n[FILE WRITTEN]: `{p}`"
+        err = edits[0].get("error", "Write failed") if edits else "Write failed"
+        return False, f"\n\n[FILE WRITE ERROR]: {err}"
+
+    def handle_prompt(self, prompt_text: str) -> str:
+        """Runs the autonomous coding agent tool loop (up to 10 turns) until completion."""
+        task_text = _prompt_task_text(prompt_text)
+        write_intent = _is_write_intent(prompt_text, task_text)
+        explicit_target = (
+            _single_explicit_target_path(
+                prompt_text,
+                task_text,
+                self.cwd,
+                self.explicit_destination,
+            )
+            if write_intent
+            else None
+        )
+        attached_files_context = prescan_and_attach_workspace_files(
+            prompt_text, self.cwd, self.explicit_destination, max_files=8, max_chars_per_file=8000
+        )
+        full_initial_user_prompt = prompt_text + attached_files_context
+
+        expected_files: List[str] = []
+        for m in re.finditer(r'(?:^|[\s"\'`])([a-zA-Z0-9_.\-/\\]+\.[a-zA-Z0-9_]{1,6})', task_text):
+            cand_f = m.group(1).strip().rstrip(".,;:?!")
+            cand_p = (self.cwd / cand_f) if not Path(cand_f).is_absolute() else Path(cand_f)
+            if cand_p.exists() and cand_f.lower() not in {"config.json", "config.yaml", "latest.json"}:
+                if cand_f not in expected_files:
+                    expected_files.append(cand_f)
+
+        system_instruction = _build_system_instruction(self.provider, self.cwd)
+
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": full_initial_user_prompt},
+        ]
+
+        max_turns = 10
+        accumulated_text = ""
+        syntax_fix_attempts = 0
+        last_resp = ""
+        file_edit_notes: List[str] = []
+        emitted_note_count = 0
+        wrote_file_in_prompt = False
+        self.last_call_meta = {}
+        call_timeout = 120 if self.provider == "ollama" else 30
+
+        for turn in range(max_turns):
+            try:
+                raw_result = call_provider_messages(self.provider, self.model, messages, self.env, timeout=call_timeout)
+                call_res = _coerce_provider_result(raw_result, self.provider, self.model)
+            except urllib.error.HTTPError as he:
+                body_txt = ""
+                try:
+                    raw_b = he.read()
+                    body_txt = _sanitize_error_body(raw_b.decode("utf-8", errors="replace") if isinstance(raw_b, bytes) else str(raw_b))
+                except Exception:
+                    body_txt = ""
+                cat = _classify_http_error(int(getattr(he, "code", 0) or 0), body_txt)
+                retry_after = _parse_retry_after(getattr(he, "headers", None))
+                summary = f"{self.provider.title()} HTTP {he.code}: {body_txt or he.reason or 'Request rejected'}"
+                self.last_call_meta = {
+                    "error_category": cat,
+                    "error_summary": summary,
+                    "status_code": int(getattr(he, "code", 0) or 0),
+                    "retry_after": retry_after,
+                    "usage": {},
+                    "finish_reason": None,
+                    "token_depleted": False,
+                }
+                err_msg = f"[PROVIDER_ERROR category={cat} status={he.code}] {summary}\n\nORCHESTRATOR_STATUS: HANDOFF"
+                self.send_update(err_msg)
+                return (accumulated_text + "\n" + err_msg).strip()
+            except ProviderCooldownError as ce:
+                summary = _sanitize_error_body(str(ce))
+                self.last_call_meta = {
+                    "error_category": "cooldown_active",
+                    "error_summary": summary,
+                    "status_code": 429,
+                    "retry_after": None,
+                    "usage": {},
+                    "finish_reason": None,
+                    "token_depleted": False,
+                }
+                err_msg = f"[PROVIDER_ERROR category=cooldown_active status=429] {summary}\n\nORCHESTRATOR_STATUS: HANDOFF"
+                self.send_update(err_msg)
+                return (accumulated_text + "\n" + err_msg).strip()
+            except Exception as exc:
+                summary = _sanitize_error_body(str(exc))
+                cat = "missing_key" if (isinstance(exc, ValueError) and "missing" in summary.lower()) else "request_failed"
+                self.last_call_meta = {
+                    "error_category": cat,
+                    "error_summary": summary,
+                    "status_code": None,
+                    "retry_after": None,
+                    "usage": {},
+                    "finish_reason": None,
+                    "token_depleted": False,
+                }
+                err_msg = f"{self.provider.title()} API request failed: {summary}\n\nORCHESTRATOR_STATUS: HANDOFF"
+                self.send_update(err_msg)
+                return (accumulated_text + "\n" + err_msg).strip()
+
+            self.last_call_meta = {
+                "error_category": call_res.error_category,
+                "error_summary": call_res.error_summary,
+                "status_code": call_res.status_code,
+                "retry_after": call_res.retry_after,
+                "usage": call_res.usage or {},
+                "finish_reason": call_res.finish_reason,
+                "token_depleted": _is_token_depleted(call_res.finish_reason),
+            }
+
+            if call_res.error_category is not None:
+                status_val = call_res.status_code or 0
+                summary_val = call_res.error_summary or f"{self.provider.title()} request failed"
+                err_msg = (
+                    f"[PROVIDER_ERROR category={call_res.error_category} status={status_val}] "
+                    f"{summary_val}\n\nORCHESTRATOR_STATUS: HANDOFF"
+                )
+                self.send_update(err_msg)
+                return (accumulated_text + "\n" + err_msg).strip()
+
+            raw_resp = call_res.text
+            if not isinstance(raw_resp, str) or not raw_resp.strip():
+                self.last_call_meta["error_category"] = "empty_response"
+                self.last_call_meta["error_summary"] = f"{self.provider.title()} returned no assistant text for model {self.model}"
+                err_msg = (
+                    f"{self.provider.title()} returned no assistant text for model {self.model}; "
+                    "no file changes were applied.\n\nORCHESTRATOR_STATUS: HANDOFF"
+                )
+                self.send_update(err_msg)
+                return (accumulated_text + "\n" + err_msg).strip()
+
+            # Treat finish_reason in {"length", "MAX_TOKENS"} as mid-stream token depletion.
+            # Do NOT apply partial edits or write half-files; trigger continuation handoff instead.
+            if _is_token_depleted(call_res.finish_reason):
+                self.last_call_meta["token_depleted"] = True
+                self.last_call_meta["error_category"] = "token_depleted"
+                self.last_call_meta["error_summary"] = (
+                    f"Mid-stream token depletion (finish_reason={call_res.finish_reason})"
+                )
+                clean_partial = re.sub(r'\{[^{}]*"tool"[^{}]*\}', '', raw_resp)
+                clean_partial = re.sub(
+                    r'(?m)^\s*ORCHESTRATOR_STATUS:\s*(?:COMPLETE|HANDOFF|NEEDS_USER)\s*$',
+                    '',
+                    clean_partial,
+                )
+                clean_partial = clean_chat_response_text(clean_partial)
+                if clean_partial.strip():
+                    self.send_update(clean_partial)
+                handoff_tail = (
+                    f"\n\n[TOKEN_DEPLETED finish_reason={call_res.finish_reason}] "
+                    "Output truncated mid-generation; no partial file edits were applied.\n\n"
+                    "ORCHESTRATOR_STATUS: HANDOFF"
+                )
+                self.send_update(handoff_tail)
+                return (accumulated_text + "\n" + clean_partial + handoff_tail).strip()
+
+            clean_display = re.sub(r'\{[^{}]*"tool"[^{}]*\}', '', raw_resp)
+            clean_display = re.sub(r'(?m)^\s*ORCHESTRATOR_STATUS:\s*(?:COMPLETE|HANDOFF|NEEDS_USER)\s*$', '', clean_display)
+            clean_display = clean_chat_response_text(clean_display)
+            if clean_display.strip():
+                self.send_update(clean_display)
+
+            accumulated_text += raw_resp + "\n"
+            last_resp = raw_resp
+            messages.append({"role": "assistant", "content": raw_resp})
+
+            had_file_edit = False
+            syntax_errors: List[str] = []
+
+            # 1. Apply edits via universal multi-pattern extractor
+            response_for_edits = (
+                _wrap_single_unlabelled_code_block(raw_resp, explicit_target, self.cwd)
+                if write_intent
+                else raw_resp
+            )
+            applied_edits = self._apply_response_edits(response_for_edits) if write_intent else []
+            for ed in applied_edits:
+                rel_p = ed.get("relative_path") or ed.get("path")
+                status = ed.get("status")
+                if status == "staged":
+                    had_file_edit = True
+                    wrote_file_in_prompt = True
+                    note = f"> 📝 Staged `{rel_p}` for review\n"
+                    file_edit_notes.append(note)
+                    if not ed.get("syntax_ok", True):
+                        syntax_errors.append(f"File: {rel_p} - SyntaxError: {ed.get('syntax_error')}")
+                elif status in {"success", "applied", "completed", "ok"} or (status != "error" and not ed.get("error")):
+                    had_file_edit = True
+                    wrote_file_in_prompt = True
+                    note = f"> 🛠️ Modified `{rel_p}`\n"
+                    file_edit_notes.append(note)
+                    if not ed.get("syntax_ok", True):
+                        syntax_errors.append(f"File: {rel_p} - SyntaxError: {ed.get('syntax_error')}")
+                else:
+                    err_msg = ed.get("error") or (ed.get("result", {}).get("error") if isinstance(ed.get("result"), dict) else None) or "Unknown edit failure"
+                    file_edit_notes.append(f"> ❌ Error editing `{rel_p}`: {err_msg}\n")
+
+            if (
+                write_intent
+                and explicit_target is not None
+                and not had_file_edit
+                and "<<<<<<< SEARCH" in raw_resp
+                and ">>>>>>> REPLACE" in raw_resp
+                and not extract_multi_file_blocks(raw_resp)
+            ):
+                patches = re.findall(r"<<<<<<< SEARCH.*?>>>>>>> REPLACE", raw_resp, re.DOTALL)
+                if len(patches) == 1:
+                    target_display = str(explicit_target)
+                    try:
+                        target_display = explicit_target.relative_to(self.cwd.resolve(strict=False)).as_posix()
+                    except ValueError:
+                        pass
+                    patch_response = f"### FILE: {target_display}\n```\n{patches[0]}\n```"
+                    for ed in self._apply_response_edits(patch_response):
+                        status = ed.get("status")
+                        if status == "success":
+                            had_file_edit = True
+                            wrote_file_in_prompt = True
+                            file_edit_notes.append(f"> 🛠️ Modified `{target_display}`\n")
+                        elif status == "staged":
+                            had_file_edit = True
+                            wrote_file_in_prompt = True
+                            file_edit_notes.append(f"> 📝 Staged `{target_display}` for review\n")
+
+            # 2. Parse @@READ:@@, @@LIST:@@, and JSON inspection tool requests
+            tool_outputs: List[str] = []
+            had_inspection_tool = False
+
+            for rpath in re.findall(r"@@READ:\s*([^@\r\n]+)@@", raw_resp):
+                val_ok, val_err, full_f = validate_safe_path(self.cwd, rpath.strip(), self.explicit_destination)
+                if not val_ok or full_f is None:
+                    tool_outputs.append(f"[TOOL: read_file '{rpath}'] ERROR: {val_err}")
+                else:
+                    ok_r, r_txt = safe_read_file(full_f)
+                    tool_outputs.append(f"[TOOL: read_file '{rpath}']:\n{r_txt}")
+                had_inspection_tool = True
+
+            for lpath in re.findall(r"@@LIST:\s*([^@\r\n]+)@@", raw_resp):
+                val_ok, val_err, full_d = validate_safe_path(self.cwd, lpath.strip(), self.explicit_destination)
+                if not val_ok or full_d is None:
+                    tool_outputs.append(f"[TOOL: list_directory '{lpath}'] ERROR: {val_err}")
+                else:
+                    ok_l, list_txt = safe_list_directory(full_d)
+                    tool_outputs.append(f"[TOOL: list_directory '{lpath}']:\n{list_txt}")
+                had_inspection_tool = True
+
+            for tr in extract_tool_requests(raw_resp):
+                tname = tr.get("tool", "")
+                if tname == "shell":
+                    cmd = tr.get("cmd") or tr.get("command") or ""
+                    out_shell = execute_shell_inspection(cmd, self.cwd, self.explicit_destination)
+                    tool_outputs.append(f"[TOOL: shell '{cmd}']:\n{out_shell}")
+                    had_inspection_tool = True
+                elif tname in {"list_directory", "ls", "dir"}:
+                    dpath = tr.get("path") or tr.get("dir") or "."
+                    val_ok, val_err, full_d = validate_safe_path(self.cwd, dpath, self.explicit_destination)
+                    if not val_ok or full_d is None:
+                        tool_outputs.append(f"[TOOL: list_directory '{dpath}'] ERROR: {val_err}")
+                    else:
+                        ok_l, list_txt = safe_list_directory(full_d)
+                        tool_outputs.append(f"[TOOL: list_directory '{dpath}']:\n{list_txt}")
+                    had_inspection_tool = True
+                elif tname in {"read_file", "read"}:
+                    fpath = tr.get("path") or tr.get("file") or ""
+                    val_ok, val_err, full_f = validate_safe_path(self.cwd, fpath, self.explicit_destination)
+                    if not val_ok or full_f is None:
+                        tool_outputs.append(f"[TOOL: read_file '{fpath}'] ERROR: {val_err}")
+                    else:
+                        ok_r, r_txt = safe_read_file(full_f)
+                        tool_outputs.append(f"[TOOL: read_file '{fpath}']:\n{r_txt}")
+                    had_inspection_tool = True
+
+            if len(file_edit_notes) > emitted_note_count:
+                notes_text = "".join(file_edit_notes[emitted_note_count:])
+                emitted_note_count = len(file_edit_notes)
+                self.send_update(notes_text)
+
+            # 3. Check for syntax errors and trigger auto-healing pass
+            if syntax_errors and syntax_fix_attempts < 2 and turn < max_turns - 1:
+                syntax_fix_attempts += 1
+                heal_prompt = (
+                    "[SYNTAX AUTO-REPAIR REQUIRED]: One or more Python files have syntax errors:\n"
+                    + "\n".join(syntax_errors)
+                    + "\nFix the SyntaxError(s) above immediately using surgical SEARCH/REPLACE edits or complete valid code."
+                )
+                messages.append({"role": "user", "content": heal_prompt})
+                continue
+
+            # 4. If inspection tools were called, feed output to next turn
+            if had_inspection_tool and turn < max_turns - 1:
+                feedback_content = "[TOOL OUTPUT]:\n" + "\n\n".join(tool_outputs)
+                if write_intent and not self.written_files:
+                    feedback_content += "\n\nHere is the requested directory/file data. Now apply the required code changes using ### FILE: <path> blocks."
+                else:
+                    feedback_content += "\n\nHere is the requested inspection data. Please conclude your response and summary now."
+                messages.append({"role": "user", "content": feedback_content})
+                continue
+
+            # 5. Multi-turn checklist enforcement across expected target files
+            remaining_expected = [
+                f for f in expected_files
+                if not any(Path(f).name.lower() == Path(w).name.lower() or f.lower() in w.lower().replace("\\", "/") for w in self.written_files)
+            ]
+            if remaining_expected and turn < max_turns - 1:
+                rem_str = ", ".join(remaining_expected)
+                done_str = ", ".join(Path(w).name for w in self.written_files) if self.written_files else "none"
+                messages.append({
+                    "role": "user",
+                    "content": f"You have updated [{done_str}], but the task also requires changes to: [{rem_str}]. Proceed immediately with the ### FILE: <path> blocks for the remaining files."
+                })
+                continue
+
+            # 6. If write intent exists and no files have been modified yet on turn 0, remind the model
+            if turn == 0 and write_intent and not self.written_files and not had_inspection_tool and turn < max_turns - 1:
+                messages.append({
+                    "role": "user",
+                    "content": "No files were created or modified yet. Please apply the required changes using a markdown fenced code block with the relative file path (e.g., ### FILE: path/to/file.py)."
+                })
+                continue
+
+            # All turns completed or no further tool interactions needed
+            break
+
+        # Finalize response text
+        clean_last = re.sub(r'\{[^{}]*"tool"[^{}]*\}', '', last_resp).strip()
+        clean_last = re.sub(r'(?m)^\s*ORCHESTRATOR_STATUS:\s*(?:COMPLETE|HANDOFF|NEEDS_USER)\s*$', '', clean_last).strip()
+        clean_last = clean_chat_response_text(clean_last)
+        if not clean_last:
+            if write_intent and not wrote_file_in_prompt:
+                clean_last = "No assistant response or file change was produced."
+            else:
+                clean_last = "All requested file operations have been completed in the workspace."
+        final_output = clean_last
+        if file_edit_notes:
+            final_output += "\n\n" + "".join(file_edit_notes)
+
+        if not re.search(r"(?im)^\s*ORCHESTRATOR_STATUS:\s*(?:COMPLETE|HANDOFF|NEEDS_USER)\s*$", final_output):
+            if (write_intent and not wrote_file_in_prompt) or "[FILE WRITE ERROR]" in final_output or "[PERMISSION DENIED]" in final_output:
+                final_output += ("\n\nORCHESTRATOR_STATUS: HANDOFF" if self.auto_approve else "\n\nORCHESTRATOR_STATUS: NEEDS_USER")
+            else:
+                final_output += "\n\nORCHESTRATOR_STATUS: COMPLETE"
+
+        return final_output
+
+    def run(self) -> None:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+
+            method = msg.get("method")
+            ident = msg.get("id")
+            params = msg.get("params") or {}
+
+            if method == "initialize":
+                self.send_json({
+                    "jsonrpc": "2.0",
+                    "id": ident,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentInfo": {
+                            "name": f"acp-bridge-{self.provider}",
+                            "title": f"ACP Bridge ({self.provider.title()}: {self.model})",
+                            "version": "1.0.0"
+                        },
+                        "agentCapabilities": {"loadSession": False}
+                    }
+                })
+
+            elif method == "initialized":
+                pass
+
+            elif method == "session/new":
+                cwd_val = params.get("cwd")
+                if cwd_val:
+                    self.cwd = Path(cwd_val)
+                self.session_id = f"sess_{self.provider}_{int(time.time())}"
+                self.send_json({
+                    "jsonrpc": "2.0",
+                    "id": ident,
+                    "result": {
+                        "sessionId": self.session_id,
+                        "models": {
+                            "currentModelId": self.model,
+                            "availableModels": [{"modelId": self.model, "name": self.model}],
+                        },
+                        "currentProviderId": self.provider,
+                        "provider": self.provider,
+                    },
+                })
+
+            elif method == "session/set_config_option":
+                self.send_json({"jsonrpc": "2.0", "id": ident, "result": {}})
+
+            elif method == "session/prompt":
+                prompt_parts = params.get("prompt", [])
+                text_prompt = ""
+                for part in prompt_parts:
+                    if isinstance(part, dict):
+                        text_prompt += part.get("text", "")
+                    elif isinstance(part, str):
+                        text_prompt += part
+
+                self._prompt_update_count = 0
+                resp_text = self.handle_prompt(text_prompt)
+                if resp_text and self._prompt_update_count == 0:
+                    self.send_update(resp_text)
+
+                prompt_result_obj = {
+                    "stopReason": "max_tokens" if self.last_call_meta.get("token_depleted") else "end_turn",
+                    "finishReason": self.last_call_meta.get("finish_reason"),
+                    "usage": self.last_call_meta.get("usage") or {},
+                    "errorCategory": self.last_call_meta.get("error_category"),
+                    "errorSummary": self.last_call_meta.get("error_summary"),
+                    "statusCode": self.last_call_meta.get("status_code"),
+                    "retryAfter": self.last_call_meta.get("retry_after"),
+                }
+                self.send_json({
+                    "jsonrpc": "2.0",
+                    "id": ident,
+                    "result": prompt_result_obj,
+                })
+
+            else:
+                if ident is not None:
+                    self.send_json({
+                        "jsonrpc": "2.0",
+                        "id": ident,
+                        "error": {"code": -32601, "message": f"Method '{method}' not found"}
+                    })
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Unified ACP Provider Bridge")
+    parser.add_argument("--provider", required=True, help="Provider name (openrouter, groq, gemini, nvidia, cloudflare, zai, cohere, github, ollama)")
+    parser.add_argument("--model", required=True, help="Model ID")
+    parser.add_argument("--auto-approve", "--yes", dest="auto_approve", action="store_true", help="Auto-approve file operations in unattended proxy mode")
+    parser.add_argument("--explicit-destination", help="Optional approved destination path outside workspace root")
+    args = parser.parse_args()
+
+    server = ACPBridgeServer(
+        provider=args.provider,
+        model=args.model,
+        auto_approve=bool(args.auto_approve),
+        explicit_destination=args.explicit_destination,
+    )
+    server.run()
+
+
+if __name__ == "__main__":
+    main()

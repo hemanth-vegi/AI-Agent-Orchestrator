@@ -1,0 +1,98 @@
+{
+  "name": "orchestrator-chat",
+  "displayName": "Orchestrator Chat",
+  "description": "VS Code chat sidebar for the AI Agent Orchestrator.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onView:orchestratorChat.view"
+  ],
+  "main": "./out/src/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "orchestratorChat",
+          "title": "Orchestrator Chat",
+          "icon": "resources/chat.svg"
+        }
+      ]
+    },
+    "views": {
+      "orchestratorChat": [
+        {
+          "id": "orchestratorChat.view",
+          "name": "Orchestrator Chat",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "orchestratorChat.open",
+        "title": "Orchestrator Chat: Open"
+      },
+      {
+        "command": "orchestratorChat.showTimeline",
+        "title": "Orchestrator: Show Execution Timeline & Status"
+      },
+      {
+        "command": "orchestratorChat.openFile",
+        "title": "Orchestrator Chat: Open File"
+      },
+      {
+        "command": "orchestratorChat.openFolder",
+        "title": "Orchestrator Chat: Open Folder as Workspace"
+      },
+      {
+        "command": "orchestratorChat.resetState",
+        "title": "Vega: Reset Orchestrator State & Run Lock"
+      },
+      {
+        "command": "orchestratorChat.statusBarAction",
+        "title": "Orchestrator: Status Bar Actions"
+      }
+    ],
+    "configuration": {
+      "title": "Orchestrator Chat",
+      "properties": {
+        "orchestratorChat.pythonPath": {
+          "type": "string",
+          "default": "python",
+          "description": "Python executable used to start the repository's orchestrator.py."
+        },
+        "orchestratorChat.orchestratorPath": {
+          "type": "string",
+          "default": "C:\\Users\\heman\\AI-Agent-Orchestrator\\orchestrator.py",
+          "description": "Absolute path to orchestrator.py."
+        },
+        "orchestratorChat.projectPath": {
+          "type": "string",
+          "default": "C:\\Users\\heman\\AI-Agent-Workspace",
+          "description": "Project folder passed to the existing orchestrator. Each task requires an explicit start confirmation."
+        },
+        "orchestratorChat.autoApprove": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically approve tasks and tool actions without requiring manual confirmation."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p .",
+    "test": "npm run compile && node --test out/test/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "@types/vscode": "^1.98.0",
+    "typescript": "^5.8.3"
+  }
+}

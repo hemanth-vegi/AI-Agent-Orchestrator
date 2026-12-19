@@ -17,6 +17,7 @@ import json
 import hashlib
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -121,12 +122,60 @@ def expand_env(value: str) -> str:
 
 def get_desktop_dir() -> Path:
     """Returns the user's effective Desktop directory (OneDrive Desktop if present, else standard Desktop)."""
+    if sys.platform == "win32":
+        try:
+            import winreg  # type: ignore
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                reg_val, _ = winreg.QueryValueEx(key, "Desktop")
+                if reg_val:
+                    expanded = Path(os.path.expandvars(str(reg_val))).expanduser()
+                    if expanded.exists():
+                        return expanded.resolve()
+        except Exception:
+            pass
+    for env_key in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
+        od_root = os.environ.get(env_key, "").strip()
+        if od_root:
+            od_desktop = Path(od_root).expanduser() / "Desktop"
+            if od_desktop.exists():
+                return od_desktop.resolve()
     home = Path.home()
     onedrive_desktop = home / "OneDrive" / "Desktop"
     std_desktop = home / "Desktop"
     if onedrive_desktop.exists():
         return onedrive_desktop.resolve()
     return std_desktop.resolve()
+
+
+def get_downloads_dir() -> Path:
+    """Returns the user's effective Downloads directory.
+
+    Prefers the Windows Shell Folders registry value for Downloads
+    ({374DE290-123F-4565-9164-39C4925E467B}, then the literal "Downloads"
+    alias) and falls back to Path.home()/Downloads on any failure.
+    """
+    if sys.platform == "win32":
+        try:
+            import winreg  # type: ignore
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                for value_name in ("{374DE290-123F-4565-9164-39C4925E467B}", "Downloads"):
+                    try:
+                        reg_val, _ = winreg.QueryValueEx(key, value_name)
+                    except OSError:
+                        continue
+                    if reg_val:
+                        expanded = Path(os.path.expandvars(str(reg_val))).expanduser()
+                        if expanded.exists() and expanded.is_dir():
+                            return expanded.resolve()
+        except Exception:
+            pass
+    return (Path.home() / "Downloads").resolve()
 
 
 def is_blacklisted_directory(p: Optional[Path]) -> bool:
@@ -311,9 +360,20 @@ def detect_explicit_directory(task: str) -> Optional[Path]:
         except Exception:
             pass
 
-    # Look for phrases like "on my Desktop", "to my Desktop", "directly on my Desktop", "on Desktop"
-    if re.search(r'\b(?:on|to|in|onto)\s+(?:my\s+)?desktop\b', task, re.IGNORECASE):
+    # Look for natural-language destination phrases like "on my Desktop",
+    # "directly on my Desktop", "in my Downloads", "save to Downloads (folder)".
+    if re.search(
+        r"\b(?:on|to|in|onto|into|save\s+to)\s+(?:my\s+)?desktop(?:\s+folder|\s+directory)?\b",
+        task,
+        re.IGNORECASE,
+    ):
         return get_desktop_dir()
+    if re.search(
+        r"\b(?:on|to|in|onto|into|save\s+to)\s+(?:my\s+)?downloads(?:\s+folder|\s+directory)?\b",
+        task,
+        re.IGNORECASE,
+    ):
+        return get_downloads_dir()
 
     return None
 
@@ -328,6 +388,8 @@ def detect_requested_filename(task: str) -> Optional[str]:
         r'(?:create|make|write|generate)\s+["\'`]?([a-zA-Z0-9_\-]+\.[a-zA-Z0-9_]{1,6})["\'`]?',
         r'(?:file\s+)?(?:named|called)\s+["\'`]?([a-zA-Z0-9_\-]+\.[a-zA-Z0-9_]{1,6})["\'`]?',
         r'(?:save\s+(?:to|in|as))\s+["\'`]?([a-zA-Z0-9_\-]+\.[a-zA-Z0-9_]{1,6})["\'`]?',
+        r'(?:save|write)\s+["\'`]?([a-zA-Z0-9_\-]+\.[a-zA-Z0-9_]{1,6})["\'`]?\s+(?:to|in|on|into)\s+(?:my\s+)?(?:desktop|downloads)\b',
+        r'(?:put|place)\s+["\'`]?([a-zA-Z0-9_\-]+\.[a-zA-Z0-9_]{1,6})["\'`]?\s+(?:on|in|to|into)\s+(?:my\s+)?(?:desktop|downloads)\b',
     ]
     for pat in patterns:
         m = re.search(pat, task, re.IGNORECASE)
@@ -542,15 +604,6 @@ def _resolve_target_context_impl(
     if active_editor_path and is_protected_directory(active_editor_path):
         raise ExplicitWorkspaceError(
             f"SECURITY FAULT: Access denied. Active editor path is in a protected repository: {active_editor_path}"
-        )
-    if (
-        active_editor_path
-        and current_workspace
-        and not is_explanation_or_query_only(task_clean, active_editor)
-        and not workspace_guard.is_within_workspace(active_editor_path, current_workspace)
-    ):
-        raise ExplicitWorkspaceError(
-            f"SECURITY FAULT: Access denied. Active editor path is outside authorized workspace: {active_editor_path}"
         )
 
     # 4. Check for Explicit Destination File Path in task or payload

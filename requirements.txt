@@ -1,0 +1,5 @@
+# AI Agent Orchestrator Dependencies
+# Core proxy, safety guard, and policy engine use Python standard library.
+# The dependencies below are for testing, linting, and development.
+pytest>=8.0.0
+ruff>=0.8.0

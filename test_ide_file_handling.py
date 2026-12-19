@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 import target_resolver
+import workspace_guard
 import orchestrator
 import orchestrator_mcp_server
 import orchestrator_proxy
@@ -395,6 +396,139 @@ def test_scenario_8_continue_config_files_never_mistaken_for_destinations(temp_w
     assert ctx_b["effective_target_file"].name == "temperature_converter.py"
 
 
+
+
+@pytest.fixture
+def temp_downloads():
+    td = Path(tempfile.mkdtemp(prefix="test_orch_downloads_")).resolve()
+    yield td
+    shutil.rmtree(td, ignore_errors=True)
+
+
+def test_scenario_9_natural_language_downloads_destination(temp_downloads, monkeypatch):
+    """Scenario 9: A prompt naming Downloads with no workspace open must resolve
+
+    to the exact Downloads directory and inject the resolved path into the prompt.
+    """
+    monkeypatch.setattr(target_resolver, "get_downloads_dir", lambda: temp_downloads)
+
+    task = "Create a Python file named downloads_check.py in my Downloads folder"
+    ctx = target_resolver.resolve_target_context(
+        task=task,
+        cfg={"project_path": "C:\\Users\\heman\\AI-Agent-Workspace"},
+    )
+
+    assert ctx["resolution_source"] == "explicit_destination"
+    assert ctx["effective_working_dir"] == temp_downloads
+    assert ctx["effective_target_file"] == temp_downloads / "downloads_check.py"
+    assert ctx["requires_file_creation"] is True
+
+    prompt = orchestrator.compose_prompt(
+        task=task,
+        history=[],
+        snapshot={"status": "", "diff_stat": "", "diff": ""},
+        project=ctx["effective_working_dir"],
+        target_file=ctx["effective_target_file"],
+        is_untitled=ctx["is_untitled"],
+        resolution_source=ctx["resolution_source"],
+    )
+    assert "[RESOLVED DESTINATION]" in prompt
+    assert str(temp_downloads) in prompt
+    assert str(temp_downloads / "downloads_check.py") in prompt
+
+
+def test_scenario_10_save_to_downloads_and_put_on_desktop_phrases(temp_downloads, temp_desktop, monkeypatch):
+    """Scenario 10: Natural-language save/put phrases resolve dir + filename."""
+    monkeypatch.setattr(target_resolver, "get_downloads_dir", lambda: temp_downloads)
+    monkeypatch.setattr(target_resolver, "get_desktop_dir", lambda: temp_desktop)
+
+    ctx = target_resolver.resolve_target_context(
+        task="save notes.txt to Downloads",
+        cfg={},
+    )
+    assert ctx["resolution_source"] == "explicit_destination"
+    assert ctx["effective_working_dir"] == temp_downloads
+    assert ctx["effective_target_file"] == temp_downloads / "notes.txt"
+
+    ctx2 = target_resolver.resolve_target_context(
+        task="Put summary.txt on my Desktop",
+        cfg={},
+    )
+    assert ctx2["resolution_source"] == "explicit_destination"
+    assert ctx2["effective_working_dir"] == temp_desktop
+    assert ctx2["effective_target_file"] == temp_desktop / "summary.txt"
+
+
+def test_scenario_11_explicit_windows_path_resolved_directly(temp_workspace):
+    """Scenario 11: A full ``C:\\`` path passes through resolved directly, never swapped."""
+    explicit = temp_workspace / "sub" / "explicit_target.py"
+    ctx = target_resolver.resolve_target_context(
+        task=f"Create a file named explicit_target.py at '{explicit}'",
+        cfg={"project_path": "C:\\Users\\heman\\AI-Agent-Workspace"},
+    )
+    assert ctx["resolution_source"] == "explicit_destination"
+    assert ctx["effective_target_file"] == explicit
+
+
+def test_stale_safety_guard_state_auto_cleared_for_new_prompt(tmp_path, monkeypatch):
+    """A new user prompt must auto-clear a stale STOPPED_BY_SAFETY_GUARD state."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    state_file = state_dir / "latest.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "status": "stopped_by_safety_guard",
+                "error": "SECURITY FAULT: blocked command",
+                "active_agent": "cline",
+                "active_agent_label": "Cline",
+                "attempts": [{"agent": "cline"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(orchestrator, "STATE_DIR", state_dir)
+
+    orchestrator.clear_safety_guard_state_if_needed()
+
+    cleared = json.loads(state_file.read_text(encoding="utf-8"))
+    assert cleared["status"] == "idle"
+    assert "error" not in cleared
+    assert "active_agent" not in cleared
+    assert "active_agent_label" not in cleared
+    assert cleared["attempts"] == [{"agent": "cline"}]
+
+    # A state that is not stopped_by_safety_guard must be left untouched
+    state_file.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    orchestrator.clear_safety_guard_state_if_needed()
+    assert json.loads(state_file.read_text(encoding="utf-8"))["status"] == "completed"
+
+
+def test_proxy_clears_stale_safety_guard_state(tmp_path):
+    """The proxy must clear stale STOPPED_BY_SAFETY_GUARD state per new prompt."""
+    state_file = tmp_path / "latest.json"
+    state_file.write_text(
+        json.dumps(
+            {"status": "stopped_by_safety_guard", "error": "blocked", "active_agent": "cline"}
+        ),
+        encoding="utf-8",
+    )
+
+    assert orchestrator_proxy.clear_stale_safety_guard_state(state_file) is True
+    cleared = json.loads(state_file.read_text(encoding="utf-8"))
+    assert cleared["status"] == "idle"
+    assert "error" not in cleared
+    assert "active_agent" not in cleared
+
+    # Missing state file: no-op
+    assert orchestrator_proxy.clear_stale_safety_guard_state(tmp_path / "missing.json") is False
+
+    # Other statuses are untouched
+    state_file.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    assert orchestrator_proxy.clear_stale_safety_guard_state(state_file) is False
+    assert json.loads(state_file.read_text(encoding="utf-8"))["status"] == "completed"
+
+
 if __name__ == "__main__":
     pytest.main(["-v", __file__])
 
@@ -471,7 +605,7 @@ def test_chat_only_request_uses_local_ollama_without_tools(monkeypatch):
     assert orchestrator.run_local_chat_only("hi", cfg) == "Hello!"
     body = json.loads(captured["request"].data.decode("utf-8"))
     assert captured["request"].get_method() == "POST"
-    assert captured["timeout"] <= 60
+    assert captured["timeout"] == 180
     assert "tools" not in body
     assert "tool_choice" not in body
     assert body["messages"][-1] == {"role": "user", "content": "hi"}
@@ -548,14 +682,24 @@ def test_explicit_workspace_nonexistent_fails_closed(temp_workspace):
         )
 
 
-def test_explicit_workspace_protected_cloudlab_fails_closed(temp_workspace):
-    """Explicit project targeting C:\\CloudLab\\mybot must fail closed."""
+def test_explicit_workspace_protected_cloudlab_fails_closed(temp_workspace, monkeypatch):
+    """Explicit project targeting C:\\CloudLab\\mybot is now permitted, while protected repos fail closed."""
     cfg = {"project_path": "C:\\Users\\heman\\AI-Agent-Workspace"}
+    # C:\CloudLab\mybot is now permitted
+    ctx = target_resolver.resolve_target_context(
+        task="Create a hello world script",
+        cfg=cfg,
+        cli_project_dir="C:\\CloudLab\\mybot",
+    )
+    assert ctx["effective_working_dir"] == Path(r"C:\CloudLab\mybot")
+
+    # Protected repo mechanism fails closed when a repository is configured as protected
+    monkeypatch.setattr(workspace_guard, "PROTECTED_REPOSITORIES", ("C:\\ProtectedTestRepo",))
     with pytest.raises(ValueError, match="protected repository; access forbidden"):
         target_resolver.resolve_target_context(
             task="Create a hello world script",
             cfg=cfg,
-            cli_project_dir="C:\\CloudLab\\mybot",
+            cli_project_dir="C:\\ProtectedTestRepo",
         )
 
 
@@ -579,14 +723,82 @@ def test_explicit_workspace_blacklisted_system_fails_closed(temp_workspace):
         )
 
 
-def test_resolve_project_protected_cloudlab_blocked():
-    """resolve_project refuses C:\\CloudLab\\mybot."""
+def test_resolve_project_protected_cloudlab_blocked(monkeypatch):
+    """resolve_project allows C:\\CloudLab\\mybot now, while refusing configured protected repositories."""
     cfg = {"project_path": "C:\\Users\\heman\\AI-Agent-Workspace"}
+    res = orchestrator.resolve_project(cfg, override="C:\\CloudLab\\mybot")
+    assert str(res).lower() == r"c:\cloudlab\mybot"
+
+    # Monkeypatch to test protected repo refusal
+    monkeypatch.setattr(workspace_guard, "PROTECTED_REPOSITORIES", ("C:\\ProtectedTestRepo",))
     with pytest.raises(orchestrator.OrchestratorError, match="Refusing to execute in protected repository"):
-        orchestrator.resolve_project(cfg, override="C:\\CloudLab\\mybot")
+        orchestrator.resolve_project(cfg, override="C:\\ProtectedTestRepo")
 
 
 def test_resolve_project_empty_override_does_not_fall_back():
     cfg = {"project_path": "C:\\Users\\heman\\AI-Agent-Workspace"}
     with pytest.raises(orchestrator.OrchestratorError, match="Explicit project directory was specified.*empty or unset"):
         orchestrator.resolve_project(cfg, override="")
+
+
+def test_external_active_editor_file_allowed(tmp_path):
+    """Point 1: Active editor files outside the workspace (e.g. OneDrive or standalone files)
+
+    must be permitted for editing rather than falsely blocked with SECURITY FAULT.
+    """
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    onedrive_dir = tmp_path / "OneDrive"
+    onedrive_dir.mkdir()
+    target_file = onedrive_dir / "server_health.py"
+    target_file.write_text("print('monitoring')\n", encoding="utf-8")
+
+    cfg = {"project_path": str(ws)}
+    payload = {
+        "projectDir": str(ws),
+        "activeFile": {
+            "name": "server_health.py",
+            "fsPath": str(target_file),
+            "isUntitled": False,
+        },
+    }
+
+    ctx = target_resolver.resolve_target_context(
+        task="Add exception handling to server_health.py",
+        cfg=cfg,
+        payload=payload,
+    )
+
+    assert ctx["resolution_source"] == "active_editor"
+    assert ctx["effective_target_file"] == target_file.resolve()
+    assert ctx["effective_working_dir"] == onedrive_dir.resolve()
+
+
+def test_extract_changed_files_suppressed_for_untitled_and_chat_only(temp_workspace):
+    """AC-1 Regression: When in untitled_editor or chat_only mode,
+
+    extract_changed_files must return empty list and never scan the workspace repository for false ADDED files.
+    """
+    # Create git repo in temp_workspace with an untracked file
+    import subprocess
+    subprocess.run(["git", "init"], cwd=str(temp_workspace), capture_output=True)
+    unrelated_file = temp_workspace / "unrelated.py"
+    unrelated_file.write_text("print('unrelated')", encoding="utf-8")
+
+    # When untitled_editor target context is passed, changed files must be empty
+    ctx_untitled = {"resolution_source": "untitled_editor", "chat_mode": "edit"}
+    changed_untitled = orchestrator.extract_changed_files(temp_workspace, target_ctx=ctx_untitled)
+    assert changed_untitled == []
+
+    # When chat_only target context is passed, changed files must be empty
+    ctx_chat = {"resolution_source": "chat_only", "chat_mode": "ask"}
+    changed_chat = orchestrator.extract_changed_files(temp_workspace, target_ctx=ctx_chat)
+    assert changed_chat == []
+
+    # When normal edit context without untitled is passed, it correctly scans git status
+    ctx_normal = {"resolution_source": "project_root", "chat_mode": "edit"}
+    changed_normal = orchestrator.extract_changed_files(temp_workspace, target_ctx=ctx_normal)
+    assert len(changed_normal) == 1
+    assert changed_normal[0]["status"] == "added"
+
+

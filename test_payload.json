@@ -1,0 +1,6 @@
+{
+    "preferredAgent":  "cline-ollama-coder",
+    "task":  "Create a file at C:\\Users\\heman\\AI-Agent-Eval-Scratch\\orchestrator_local_acceptance_smoke.py",
+    "uiMode":  true,
+    "projectDir":  "C:\\Users\\heman\\AI-Agent-Eval-Scratch"
+}

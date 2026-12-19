@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,18 @@ PATH_KEYS = {
 }
 SENSITIVE_NAMES = {".ssh", ".aws", ".azure", ".gnupg", ".kube", ".cline", ".continue"}
 SENSITIVE_SUFFIXES = {".key", ".pem", ".p12", ".pfx", ".keystore"}
-PROTECTED_REPOSITORIES = (r"C:\CloudLab\mybot",)
+SAFE_ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
+
+
+def _load_protected_repositories() -> tuple[str, ...]:
+    env = os.environ.get("ORCHESTRATOR_PROTECTED_REPOS", "").strip()
+    if not env:
+        return ()
+    parts = re.split(r"[;,]", env)
+    return tuple(p.strip() for p in parts if p.strip())
+
+
+PROTECTED_REPOSITORIES: tuple[str, ...] = _load_protected_repositories()
 OUTSIDE_WORKSPACE_ERROR = "SECURITY FAULT: Access denied. Path outside authorized workspace."
 
 
@@ -28,14 +40,119 @@ def _same_or_child(path: str, root: str) -> bool:
 
 def is_protected_repository(path: str | Path) -> bool:
     """Block the protected repository lexically and through symlink aliases."""
+    repos = PROTECTED_REPOSITORIES or _load_protected_repositories()
+    if not repos:
+        return False
     raw_path = os.path.expandvars(os.path.expanduser(str(path)))
-    if any(_same_or_child(raw_path, root) for root in PROTECTED_REPOSITORIES):
+    if any(_same_or_child(raw_path, root) for root in repos):
         return True
     try:
         resolved = str(Path(raw_path).resolve(strict=False))
     except (OSError, RuntimeError):
         return False
-    return any(_same_or_child(resolved, root) for root in PROTECTED_REPOSITORIES)
+    return any(_same_or_child(resolved, root) for root in repos)
+
+
+def get_desktop_roots() -> tuple[Path, ...]:
+    """Return resolved user Desktop directories (e.g. OneDrive Desktop and standard Desktop)."""
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        try:
+            import winreg  # type: ignore
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                reg_val, _ = winreg.QueryValueEx(key, "Desktop")
+                if reg_val:
+                    candidates.append(Path(os.path.expandvars(str(reg_val))).expanduser())
+        except Exception:
+            pass
+    for env_key in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
+        od_root = os.environ.get(env_key, "").strip()
+        if od_root:
+            candidates.append(Path(od_root).expanduser() / "Desktop")
+    home = Path.home()
+    candidates.append(home / "OneDrive" / "Desktop")
+    candidates.append(home / "Desktop")
+
+    seen: set[str] = set()
+    roots: list[Path] = []
+    for cand in candidates:
+        try:
+            resolved = cand.resolve(strict=False)
+            key = os.path.normcase(str(resolved))
+            if key not in seen and resolved.exists() and resolved.is_dir():
+                seen.add(key)
+                roots.append(resolved)
+        except (OSError, RuntimeError):
+            continue
+    return tuple(roots)
+
+
+def is_allowed_desktop_path(candidate: str | Path) -> bool:
+    """Allow non-sensitive read/write/run targets under the resolved Windows Desktop."""
+    try:
+        cand = Path(candidate).resolve(strict=False)
+    except (OSError, RuntimeError):
+        return False
+    if is_sensitive(cand):
+        return False
+    return any(cand == root or is_within_workspace(cand, root) for root in get_desktop_roots())
+
+
+def _shell_folder_roots(value_names: tuple[str, ...]) -> tuple[Path, ...]:
+    """Read raw expandable paths from HKCU Explorer User Shell Folders."""
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        try:
+            import winreg  # type: ignore
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                for name in value_names:
+                    try:
+                        reg_val, _ = winreg.QueryValueEx(key, name)
+                    except OSError:
+                        continue
+                    if reg_val:
+                        candidates.append(Path(os.path.expandvars(str(reg_val))).expanduser())
+        except Exception:
+            pass
+    return tuple(candidates)
+
+
+def get_downloads_roots() -> tuple[Path, ...]:
+    """Return resolved user Downloads directories (Shell Folders first, then ~/Downloads)."""
+    candidates: list[Path] = list(
+        _shell_folder_roots(("{374DE290-123F-4565-9164-39C4925E467B}", "Downloads"))
+    )
+    candidates.append(Path.home() / "Downloads")
+
+    seen: set[str] = set()
+    roots: list[Path] = []
+    for cand in candidates:
+        try:
+            resolved = cand.resolve(strict=False)
+            key = os.path.normcase(str(resolved))
+            if key not in seen and resolved.exists() and resolved.is_dir():
+                seen.add(key)
+                roots.append(resolved)
+        except (OSError, RuntimeError):
+            continue
+    return tuple(roots)
+
+
+def is_allowed_downloads_path(candidate: str | Path) -> bool:
+    """Allow non-sensitive read/write/run targets under the resolved Windows Downloads folder."""
+    try:
+        cand = Path(candidate).resolve(strict=False)
+    except (OSError, RuntimeError):
+        return False
+    if is_sensitive(cand):
+        return False
+    return any(cand == root or is_within_workspace(cand, root) for root in get_downloads_roots())
 
 
 def is_within_workspace(candidate: str | Path, workspace: str | Path) -> bool:
@@ -87,7 +204,7 @@ def is_sensitive(path: Path) -> bool:
     return (
         is_protected_repository(path)
         or any(part.lower() in SENSITIVE_NAMES for part in path.parts)
-        or name.startswith(".env")
+        or (name.startswith(".env") and name not in SAFE_ENV_TEMPLATES)
         or name in {"credentials", "credentials.json", ".npmrc", ".pypirc", ".netrc"}
         or name.startswith(("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"))
         or any(word in name for word in ("private_key", "private-key", "credential", "secret", "access_token"))
@@ -162,8 +279,15 @@ def inspect_tool_paths(
             return False, f"Sensitive or protected path access is blocked: {candidate}", observed
         if is_within_workspace(candidate, root):
             continue
-        if allowed_external is not None and candidate == allowed_external:
+        if is_allowed_desktop_path(candidate):
             continue
+        if is_allowed_downloads_path(candidate):
+            continue
+        if allowed_external is not None:
+            if allowed_external.is_dir() and is_within_workspace(candidate, allowed_external):
+                continue
+            if candidate == allowed_external:
+                continue
         return False, OUTSIDE_WORKSPACE_ERROR, observed
     return True, None, observed
 

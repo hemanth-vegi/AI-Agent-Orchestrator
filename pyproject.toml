@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-agent-orchestrator"
+version = "1.0.0"
+description = "Auto-failover proxy and safety guard system for VS Code coding agents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = [
+    ".git",
+    ".venv",
+    "venv",
+    "backups",
+    "cline-ollama-config",
+    "orchestrator-chat-extension",
+    "__pycache__",
+]
+
+[tool.ruff.lint]
+select = ["E9", "F"]
+ignore = [
+    "F401",  # Unused imports in test suites and legacy adapters
+    "F403",  # Wildcard imports in legacy test scripts
+    "F405",  # Undefined names from wildcard imports
+    "F541",  # f-string without placeholders
+    "F811",  # Redefinition of unused symbols in legacy adapters
+    "F841",  # Local variable assigned but never used
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+norecursedirs = [
+    "backups",
+    "cline-ollama-config",
+    "orchestrator-chat-extension",
+    ".git",
+    ".venv",
+    "venv",
+]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+filterwarnings = [
+    "ignore::pytest.PytestReturnNotNoneWarning",
+]

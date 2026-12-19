@@ -1,66 +1,227 @@
-# AI Agent Orchestrator (Windows, v1 scaffold)
+# AI Agent Orchestrator
 
-This is a local, free-tier-first task handoff orchestrator. It launches ACP-capable agents one at a time, asks before each tool action, saves progress/handoff context, detects common provider/quota failures, and stops for user review rather than claiming success when an agent's status is unclear.
+[![CI](https://github.com/hemanth/AI-Agent-Orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/hemanth/AI-Agent-Orchestrator/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Docker Ready](https://img.shields.io/badge/docker-ready-2496ED.svg?logo=docker&logoColor=white)](Dockerfile)
+[![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 
-## Important limitations (read first)
+> **Autonomous Multi-Brain Failover Proxy, Circuit Breaker & Safety Guard System for VS Code & Continue Coding Agents.**
 
-- **Amazon Q VS Code extension itself is not directly controlled by this orchestrator.** Kiro CLI is used as the first *controllable* agent because it is the successor/related CLI interface. The existing Amazon Q extension stays installed and unchanged.
-- **Continue is manual-only in v1.** The VS Code extension is present, but this installation has no verified standalone agent CLI for automatic orchestration.
-- **Ollama is text-only as the final fallback in v1.** It creates a recovery plan, not automated file edits.
-- No software can guarantee zero monetary spend from provider behavior alone. This project forbids paid fallback/overages in its own routing, uses the explicit OpenRouter free model with Cline, and requires you to check your included Kiro/Copilot allowances. If a provider requests billing/upgrading, cancel and don't approve it.
-- ACP tool permissions are never auto-approved. Approve one-time operations only after reading them. The program will not offer persistent/"always allow" approvals.
-- Agents can modify the target project after you approve their tool requests. Review the diff before accepting changes.
+---
 
-## Paths
+## 🎯 Overview
 
-- Orchestrator code, config, state, and logs live in this folder.
-- Default coding workspace is `C:\CloudLab\mybot`.
-- `state\latest.json` and `logs\run-<id>.json` save task/handoff history. Avoid adding secrets to task prompts because summaries are logged locally.
+Modern AI coding agents (Continue, Cline, Copilot) frequently run into common developer pain points:
+- **Rate-limit gridlock:** Hitting HTTP `429 Too Many Requests` mid-task stalls developer momentum.
+- **Midstream context & token exhaustion:** Agents truncate code generation when token limits are reached.
+- **Rogue terminal commands:** Agents inadvertently running dangerous commands (`git reset --hard`, `git clean -f`, `rm -rf`, `pip install --force-reinstall`).
+- **Workspace escapes:** Agents reading or modifying sensitive files outside the project root (`.ssh/id_rsa`, `.env`, certificates).
+- **Accidental paid cloud charges:** Unchecked routing falling back to metered cloud APIs.
 
-## Prerequisites
+**AI-Agent-Orchestrator** solves these problems by providing an intelligent, local OpenAI-compatible proxy layer (port `8765`) between your IDE coding agent and LLM inference providers. It automatically cascades requests across verified zero-cost cloud providers and local offline models in **0ms**, while strictly enforcing workspace boundaries and terminal command safety.
 
-- Python 3.10+
-- Kiro CLI logged in with the free allowance
-- Cline CLI, logged in/configured to use `nvidia/nemotron-3.5-lightning:free` via OpenRouter
-- GitHub Copilot CLI authenticated with included plan allowance only
-- Ollama running locally, with `qwen2.5-coder:3b` pulled
+---
 
-## First: network-free self-test
+## 🏗️ Architecture
 
-From this folder:
+```mermaid
+flowchart TD
+    IDE["💻 VS Code / Continue IDE Agent"]
+    
+    subgraph Proxy ["🛡️ AI-Agent-Orchestrator (Port 8765)"]
+        direction TB
+        Endpoint["OpenAI-Compatible HTTP Server<br/>(/v1/chat/completions, /v1/models, /health)"]
+        Safety["🛡️ Safety Guard<br/>Blocks destructive shell commands (rm -rf, git reset)"]
+        Workspace["📁 Workspace Guard<br/>Enforces workspace boundary & blocks .env / .ssh"]
+        Circuit["⚡ Smart Quota Circuit Breaker<br/>HTTP 429 tracking & fast in-memory skip (&lt;1ms)"]
+        Router["🔀 Multi-Brain Cascade Router<br/>Strict zero-cost policy enforcement"]
+    end
+    
+    subgraph Providers ["🌐 Multi-Brain Inference Providers"]
+        CloudFree["☁️ Cloud Zero-Cost Providers<br/>(OpenRouter, Groq, Gemini, Cloudflare, Cohere)"]
+        LocalOllama["🖥️ Local Offline Ollama<br/>(Qwen 2.5 Coder 3B / Vega)"]
+    end
 
-```powershell
-python .\orchestrator.py --self-test
+    IDE -->|OpenAI SSE Stream / POST| Endpoint
+    Endpoint --> Safety
+    Safety --> Workspace
+    Workspace --> Circuit
+    Circuit --> Router
+    Router -->|Primary Request| CloudFree
+    CloudFree -.->|HTTP 429 / Timeout / 500| Circuit
+    Circuit -->|Fast Failover Cascade| LocalOllama
+    LocalOllama -->|Progressive SSE Stream| IDE
 ```
 
-Expected: `SELF-TEST PASSED.` No AI requests or project changes.
+---
 
-## Read-only preflight
+## ✨ Key Capabilities
 
-```powershell
-python .\orchestrator.py --check
+### ⚡ 1. Smart Quota Circuit Breaker & 0ms Fast Skip
+- When a cloud provider returns HTTP `429 Rate Limit Exceeded`, `502/503`, or connection timeout, the circuit breaker instantly marks the provider into cooldown (>= 180s).
+- Subsequent requests check provider health in-memory in **< 1ms**, skipping depleted models without wasting time on dead network calls.
+- Cooldown state persists across sessions in `logs/cooldown_state.json`.
+
+### 🔄 2. Midstream Token Depletion Relay
+- If an agent runs out of output tokens or disconnects mid-generation, the orchestrator seamlessly captures partial output and feeds it to the next candidate model in the cascade with a continuation prompt, preventing truncated code blocks.
+
+### 🛡️ 3. Command Safety Guardrails (`safety_guard.py`)
+- **Instantly Blocked:** High-risk, irreversible shell commands (`git reset --hard`, `git clean -f`, `rm -rf`, `rmdir /s /q`, `format`, `diskpart`, `Drop database`, `pip install --force-reinstall`).
+- **Whitelisted & Auto-Approved:** Safe inspection commands (`git status`, `git diff`, `git log`, `python ...`, `pytest`, `ls`, `dir`).
+- **Interactive Confirmation (`ASK`):** Unrecognized commands prompt the user for interactive approval rather than running blindly.
+
+### 📁 4. Workspace Boundary Enforcement (`workspace_guard.py`)
+- Prevents path traversal attacks (`..\`, `../../etc/passwd`).
+- Blocks access to sensitive files and credentials (`.env*`, `.ssh/`, `.aws/`, `.kube/`, `*.pem`, `*.key`).
+- Prevents tampering with protected repository roots or system directories.
+
+### 💰 5. Strict Zero-Cost Policy Enforcement (`provider_policy.py`)
+- Fails closed: only explicitly approved zero-cost provider/model pairs are eligible for inference.
+- Eliminates surprise billing by never auto-discovering or invoking metered cloud models.
+
+### 🖥️ 6. Offline Local Model Immunity
+- Local Ollama models (`qwen2.5-coder-backup:3b`, `vega:latest`, `qwen2.5:3b`) are permanently immune from quota cooldowns, ensuring a 100% reliable local fallback when internet access is lost.
+
+---
+
+## 🚀 Quickstart Guide
+
+### Option A: Local Python Setup
+
+1. **Clone and enter repository:**
+   ```bash
+   git clone https://github.com/hemanth/AI-Agent-Orchestrator.git
+   cd AI-Agent-Orchestrator
+   ```
+
+2. **Set up virtual environment (Python 3.10+):**
+   ```bash
+   python -m venv .venv
+   # Windows:
+   .venv\Scripts\activate
+   # Linux / macOS:
+   source .venv/bin/activate
+   ```
+
+3. **Install dependencies:**
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+4. **Configure environment variables:**
+   ```bash
+   cp .env.example .env
+   # Edit .env and supply your API keys (all optional)
+   ```
+
+5. **Start the orchestrator proxy:**
+   ```bash
+   python orchestrator_proxy.py
+   ```
+   The proxy starts on `http://127.0.0.1:8765/v1`.
+
+---
+
+### Option B: Docker & Docker Compose
+
+Run the orchestrator proxy in a secure, non-root isolated container:
+
+```bash
+# Using Docker Compose
+docker compose up -d
+
+# Check health
+curl http://localhost:8765/health
 ```
 
-This checks command availability and local Ollama. It does not send prompts. Fix missing commands before running tasks.
-
-## Run a task
-
-Use the explicit project path if needed:
-
-```powershell
-python .\orchestrator.py --project 'C:\CloudLab\mybot' --task 'Describe the coding task here'
+Or build and run manually with Docker:
+```bash
+docker build -t ai-agent-orchestrator:latest .
+docker run -d -p 8765:8765 --env-file .env --name orchestrator ai-agent-orchestrator:latest
 ```
 
-The program asks you to type `APPLY` to start. Each agent receives the current task, project status/diff, and previous agents' handoff notes. Tool permission prompts are interactive. Press Enter/deny at permission prompts to reject an operation. If a user denies a tool, stop the task rather than trying to bypass the denial.
+---
 
-The orchestrator tries Kiro CLI ACP v3, then Cline ACP pinned to the free OpenRouter model, then GitHub Copilot CLI ACP. If no ACP agent completes the task, Ollama returns a local text-only recovery plan. Continue is documented as manual-only.
+## 🔌 IDE Integration (VS Code / Continue)
 
-## Recovery
+Add the Orchestrator as a custom model in your `~/.continue/config.json`:
 
-Before a second attempt, inspect:
-
-```powershell
-Get-Content .\state\latest.json
+```json
+{
+  "models": [
+    {
+      "title": "Auto-Failover Orchestrator",
+      "provider": "openai",
+      "model": "auto-failover-orchestrator",
+      "apiBase": "http://127.0.0.1:8765/v1",
+      "apiKey": "local-orchestrator"
+    },
+    {
+      "title": "Local Fast (Ollama)",
+      "provider": "openai",
+      "model": "local-fast",
+      "apiBase": "http://127.0.0.1:8765/v1",
+      "apiKey": "local-orchestrator"
+    }
+  ]
+}
 ```
 
-Use the logs to understand earlier changes; inspect your project's `git diff` before deciding to continue. No changes are automatically reverted, because an agent may have made useful partial progress.
+---
+
+## ⚙️ Configuration Reference
+
+All configuration is managed via environment variables (or `.env` file):
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `HOST` | `127.0.0.1` | Proxy bind host (`0.0.0.0` for Docker) |
+| `PORT` | `8765` | Proxy HTTP port |
+| `OPENROUTER_API_KEY` | *(empty)* | Key for OpenRouter (`openrouter/free`, `nemotron`) |
+| `GROQ_API_KEY` | *(empty)* | Key for Groq (`llama-3.3-70b-versatile`, `qwen3.8-27b`) |
+| `GEMINI_API_KEY` | *(empty)* | Key for Google Gemini (`gemini-flash-latest`) |
+| `COHERE_API_KEY` | *(empty)* | Key for Cohere (`command-r`) |
+| `CLOUDFLARE_API_TOKEN` | *(empty)* | Token for Cloudflare Workers AI |
+| `CLOUDFLARE_ACCOUNT_ID`| *(empty)* | Account ID for Cloudflare Workers AI |
+| `NVIDIA_API_KEY` | *(empty)* | Key for NVIDIA NIM evaluation models |
+| `ORCHESTRATOR_AUTO_APPROVE` | `0` | Set to `1` to auto-approve non-destructive commands |
+| `ORCHESTRATOR_PROTECTED_REPOS`| *(empty)*| Semicolon-delimited paths to protected repositories |
+
+---
+
+## 🧪 Testing & Verification
+
+The test suite is 100% hermetic and runs offline without external dependencies or live keys:
+
+```bash
+# Run unit & integration test suite
+pytest tests/ -v
+
+# Run linting check
+ruff check .
+
+# Validate Python bytecode compilation
+python -m compileall -q -x "(backups|\.venv|venv)" .
+```
+
+### Test Suite Structure
+
+- `tests/test_safety_guard.py`: Validates command safety rules, regex blocklists, safe command whitelists, auto-approval overrides, and unattended sentinels.
+- `tests/test_workspace_guard.py`: Validates path traversal boundaries, sensitive credential shields (`.env`, `.ssh`), and external destination locks.
+- `tests/test_proxy_failover.py`: Validates circuit breaker cooldowns, sub-millisecond fast-skips, local Ollama immunity, loopback `/health` and `/v1/models` HTTP endpoints, SSE streaming format, and zero-cost policy enforcement.
+
+---
+
+## 🔒 Security & Privacy
+
+1. **Non-Root Container:** Dockerfile provisions and runs as a dedicated non-root `orchestrator` user (UID `10001`).
+2. **Zero Hardcoded Secrets:** Enforced via strict `.gitignore` and `.dockerignore`.
+3. **No Unsanctioned Outbound Traffic:** The orchestrator never pings analytics, telemetry, or unapproved paid endpoints.
+4. **Local Data Persistence:** State and logs remain strictly on local disk (`state/` and `logs/`).
+
+---
+
+## 📄 License
+
+This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.

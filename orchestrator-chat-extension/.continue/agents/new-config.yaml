@@ -1,0 +1,19 @@
+name: ⚡ Auto-Failover Orchestrator
+version: 1.0.0
+schema: v1
+
+models:
+  - name: "⚡ Auto-Failover Orchestrator (10-Model Cascade)"
+    provider: openai
+    model: auto-failover-orchestrator
+    apiBase: http://127.0.0.1:8765/v1
+    apiKey: local-orchestrator
+    roles:
+      - chat
+      - edit
+      - apply
+  - name: "Qwen2.5-Coder 3B (Local Fallback)"
+    provider: ollama
+    model: qwen2.5-coder-backup:3b
+    roles:
+      - chat

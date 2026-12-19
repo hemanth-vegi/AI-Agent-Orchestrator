@@ -1,0 +1,8 @@
+name: orchestrator
+version: 1.0.0
+schema: v1
+mcpServers:
+  - name: orchestrator
+    command: C:\Users\heman\AppData\Local\Programs\Python\Python311\python.exe
+    args:
+      - C:\Users\heman\AI-Agent-Orchestrator\orchestrator_mcp_server.py

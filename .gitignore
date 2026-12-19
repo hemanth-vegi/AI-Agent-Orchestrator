@@ -1,26 +1,61 @@
-﻿# Byte-compiled / optimized / DLL files
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
 *$py.class
+*.so
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
 
 # Environment and secrets (Never commit credentials)
 .env
 .env.*
+!.env.example
 *.key
 *.pem
+*.p12
+*.pfx
+*.keystore
+
+# Local databases and SQLite
+*.db
+*.sqlite
+*.sqlite3
 
 # Orchestrator runtime logs and state
 logs/
 state/
+*.log
 
-# Local configuration backups and test artifacts
-*.backup-*
+# Backups, scratch scripts, and temporary reports
+backups/
+*.bak
+*.bak.*
+*.bak-*
+*.backup*
 *.cline-test-backup-*
 *.tmp
-apply_cline_adapter.py
+*.temp
+_audit*
+_inspect*
+_dry_run*
+*.bundle.txt
+repo_bundle.txt
+full_clean_bundle.txt
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
 
 # Editor and OS artifacts
 .vscode/
 .idea/
 Thumbs.db
 Desktop.ini
+.DS_Store
+
+.exvisit/
+cline-ollama-config/data/

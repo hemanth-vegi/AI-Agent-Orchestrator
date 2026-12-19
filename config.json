@@ -1,218 +1,365 @@
-﻿{
-    "project_path":  "C:\\Users\\heman\\AI-Agent-Workspace",
-    "agents":  [
-                   {
-                       "name":  "kiro",
-                       "label":  "Kiro CLI (Amazon Q successor; separate from Amazon Q VS Code extension)",
-                       "type":  "acp",
-                       "enabled":  true,
-                       "command":  "%LOCALAPPDATA%\\Kiro-Cli\\kiro-cli.exe",
-                       "args":  [
-                                    "acp",
-                                    "--agent-engine=v3"
-                                ],
-                       "timeout_seconds":  900,
-                       "tier":  "enterprise_trial"
-                   },
-                   {
-                       "name":  "cline-nemotron-ultra",
-                       "label":  "Cline (Nemotron 3 Ultra Free)",
-                       "type":  "cline_cli",
-                       "tier":  "architecture",
-                       "tags":  [
-                                    "refactor",
-                                    "system",
-                                    "architecture",
-                                    "design",
-                                    "planning"
-                                ],
-                       "command":  "node",
-                       "args":  [
-                                    "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
-                                    "--json",
-                                    "--provider",
-                                    "openrouter",
-                                    "--model",
-                                    "nvidia/nemotron-3-ultra:free",
-                                    "--auto-approve",
-                                    "false"
-                                ],
-                       "timeout_seconds":  900,
-                       "enabled":  true
-                   },
-                   {
-                       "name":  "cline-nemotron-3.5",
-                       "label":  "Cline (Nemotron 3.5 Lightning Free)",
-                       "type":  "cline_cli",
-                       "tier":  "fast_coding",
-                       "tags":  [
-                                    "speed",
-                                    "feature",
-                                    "script",
-                                    "general"
-                                ],
-                       "command":  "node",
-                       "args":  [
-                                    "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
-                                    "--json",
-                                    "--provider",
-                                    "openrouter",
-                                    "--model",
-                                    "nvidia/nemotron-3.5-lightning:free",
-                                    "--auto-approve",
-                                    "false"
-                                ],
-                       "timeout_seconds":  900,
-                       "enabled":  true
-                   },
-                   {
-                       "name":  "cline-flint",
-                       "label":  "Cline (Recursive Flint Free)",
-                       "type":  "cline_cli",
-                       "tier":  "bugfix",
-                       "tags":  [
-                                    "bug",
-                                    "fix",
-                                    "error",
-                                    "traceback",
-                                    "test",
-                                    "patch"
-                                ],
-                       "command":  "node",
-                       "args":  [
-                                    "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
-                                    "--json",
-                                    "--provider",
-                                    "openrouter",
-                                    "--model",
-                                    "recursive/flint:free",
-                                    "--auto-approve",
-                                    "false"
-                                ],
-                       "timeout_seconds":  900,
-                       "enabled":  true
-                   },
-                   {
-                       "name":  "cline-cohere",
-                       "label":  "Cline (Cohere North Mini Code Free)",
-                       "type":  "cline_cli",
-                       "tier":  "bugfix",
-                       "tags":  [
-                                    "debug",
-                                    "terminal",
-                                    "cli",
-                                    "syntax"
-                                ],
-                       "command":  "node",
-                       "args":  [
-                                    "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
-                                    "--json",
-                                    "--provider",
-                                    "openrouter",
-                                    "--model",
-                                    "cohere/north-mini-code:free",
-                                    "--auto-approve",
-                                    "false"
-                                ],
-                       "timeout_seconds":  900,
-                       "enabled":  true
-                   },
-                   {
-                       "name":  "cline-dots3",
-                       "label":  "Cline (Dots3 Note Preview Free)",
-                       "type":  "cline_cli",
-                       "tier":  "multistep",
-                       "tags":  [
-                                    "multistep",
-                                    "reasoning",
-                                    "docs"
-                                ],
-                       "command":  "node",
-                       "args":  [
-                                    "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
-                                    "--json",
-                                    "--provider",
-                                    "openrouter",
-                                    "--model",
-                                    "dots-studio/dots3-note-preview:free",
-                                    "--auto-approve",
-                                    "false"
-                                ],
-                       "timeout_seconds":  900,
-                       "enabled":  true
-                   },
-                   {
-                       "name":  "cline-gemma4",
-                       "label":  "Cline (Gemma 4 31B IT Free)",
-                       "type":  "cline_cli",
-                       "tier":  "general",
-                       "tags":  [
-                                    "general",
-                                    "explanation",
-                                    "analysis"
-                                ],
-                       "command":  "node",
-                       "args":  [
-                                    "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
-                                    "--json",
-                                    "--provider",
-                                    "openrouter",
-                                    "--model",
-                                    "google/gemma-4-31b-it:free",
-                                    "--auto-approve",
-                                    "false"
-                                ],
-                       "timeout_seconds":  900,
-                       "enabled":  true
-                   },
-                   {
-                       "name":  "cline-free-router",
-                       "label":  "Cline (OpenRouter Free Router Auto)",
-                       "type":  "cline_cli",
-                       "tier":  "pool_router",
-                       "tags":  [
-                                    "fallback_router",
-                                    "auto"
-                                ],
-                       "command":  "node",
-                       "args":  [
-                                    "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
-                                    "--json",
-                                    "--provider",
-                                    "openrouter",
-                                    "--model",
-                                    "openrouter/free",
-                                    "--auto-approve",
-                                    "false"
-                                ],
-                       "timeout_seconds":  900,
-                       "enabled":  true
-                   },
-                   {
-                       "name":  "copilot",
-                       "label":  "GitHub Copilot CLI (included free allowance only)",
-                       "type":  "acp",
-                       "enabled":  true,
-                       "command":  "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\bin\\copilot-shim\\copilot.exe",
-                       "args":  [
-                                    "--acp",
-                                    "--stdio"
-                                ],
-                       "timeout_seconds":  900,
-                       "tier":  "subscription_backup"
-                   }
-               ],
-    "ollama":  {
-                   "model":  "qwen2.5-coder:3b",
-                   "api_url":  "http://127.0.0.1:11434/api/chat",
-                   "timeout_seconds":  180,
-                   "role":  "last-resort text-only recovery-plan generator; does not edit files"
-               },
-    "safety":  {
-                   "paid_fallback":  false,
-                   "auto_approve_tools":  false,
-                   "persist_tool_approvals":  false,
-                   "continue_after_user_denial":  false,
-                   "project_mutation_requires_confirmation":  true
-               }
+{
+  "project_path": "C:\\Users\\heman\\AI-Agent-Workspace",
+  "agents": [
+    {
+      "name": "kiro",
+      "label": "Kiro CLI (Amazon Q successor; separate from Amazon Q VS Code extension)",
+      "type": "acp",
+      "enabled": false,
+      "command": "%LOCALAPPDATA%\\Kiro-Cli\\kiro-cli.exe",
+      "args": [
+        "acp",
+        "--agent-engine=v3"
+      ],
+      "timeout_seconds": 900,
+      "tier": "enterprise_trial",
+      "zero_cost_only": true
+    },
+    {
+      "name": "cline-nemotron-ultra",
+      "label": "Cline (Nemotron 3 Ultra Free)",
+      "type": "cline_cli",
+      "tier": "architecture",
+      "tags": [
+        "refactor",
+        "system",
+        "architecture",
+        "design",
+        "planning"
+      ],
+      "command": "node",
+      "args": [
+        "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
+        "--json",
+        "--provider",
+        "openrouter",
+        "--model",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "--auto-approve",
+        "false"
+      ],
+      "timeout_seconds": 900,
+      "enabled": true
+    },
+    {
+      "name": "cline-free-router",
+      "label": "Cline (OpenRouter Free Router Auto)",
+      "type": "cline_cli",
+      "tier": "pool_router",
+      "tags": [
+        "fallback_router",
+        "auto"
+      ],
+      "command": "node",
+      "args": [
+        "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
+        "--json",
+        "--provider",
+        "openrouter",
+        "--model",
+        "openrouter/free",
+        "--auto-approve",
+        "false"
+      ],
+      "timeout_seconds": 900,
+      "enabled": true
+    },
+    {
+      "name": "copilot",
+      "label": "GitHub Copilot CLI (included free allowance only)",
+      "type": "acp",
+      "enabled": false,
+      "command": "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\bin\\copilot-shim\\copilot.exe",
+      "args": [
+        "--acp",
+        "--stdio",
+        "--disable-builtin-mcps"
+      ],
+      "timeout_seconds": 900,
+      "tier": "subscription_backup",
+      "zero_cost_only": true
+    },
+    {
+      "name": "cline-ling-3.0-flash",
+      "label": "Ling 3.0 Flash (free)",
+      "type": "cline_cli",
+      "tier": "fast_coding",
+      "tags": [
+        "speed",
+        "feature",
+        "script",
+        "general"
+      ],
+      "command": "node",
+      "args": [
+        "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
+        "--json",
+        "--provider",
+        "openrouter",
+        "--model",
+        "inclusionai/ling-3.0-flash:free",
+        "--auto-approve",
+        "false"
+      ],
+      "timeout_seconds": 900,
+      "enabled": false,
+      "zero_cost_only": true
+    },
+    {
+      "name": "cline-groq-llama3",
+      "label": "Groq (Llama 3.3 70B)",
+      "type": "cline_cli",
+      "tier": "fast_coding",
+      "tags": [
+        "speed",
+        "general"
+      ],
+      "command": "node",
+      "args": [
+        "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
+        "--json",
+        "--provider",
+        "groq",
+        "--model",
+        "llama-3.3-70b-versatile",
+        "--auto-approve",
+        "false"
+      ],
+      "timeout_seconds": 900,
+      "enabled": true,
+      "zero_cost_only": true
+    },
+    {
+      "name": "cline-gemini-flash",
+      "label": "Google Gemini (Flash Fast)",
+      "type": "cline_cli",
+      "tier": "general",
+      "tags": [
+        "context",
+        "multistep"
+      ],
+      "command": "node",
+      "args": [
+        "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
+        "--json",
+        "--provider",
+        "gemini",
+        "--model",
+        "gemini-2.5-flash",
+        "--auto-approve",
+        "false"
+      ],
+      "timeout_seconds": 900,
+      "enabled": true,
+      "zero_cost_only": true
+    },
+    {
+      "name": "cline-cohere-direct",
+      "label": "Cohere API (Command R 2024)",
+      "type": "cline_cli",
+      "tier": "bugfix",
+      "tags": [
+        "debug",
+        "cli"
+      ],
+      "command": "node",
+      "args": [
+        "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
+        "--json",
+        "--provider",
+        "cohere",
+        "--model",
+        "command-r-08-2024",
+        "--auto-approve",
+        "false"
+      ],
+      "timeout_seconds": 900,
+      "enabled": true,
+      "zero_cost_only": true
+    },
+    {
+      "name": "cline-ollama-vega",
+      "label": "Local Ollama (Vega)",
+      "type": "cline_cli",
+      "tier": "local_first",
+      "tags": [
+        "local",
+        "ollama"
+      ],
+      "command": "node",
+      "args": [
+        "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
+        "--config",
+        "C:\\Users\\heman\\AI-Agent-Orchestrator\\cline-ollama-config",
+        "--json",
+        "--provider",
+        "ollama",
+        "--model",
+        "vega:latest",
+        "--auto-approve",
+        "false"
+      ],
+      "timeout_seconds": 900,
+      "enabled": true,
+      "zero_cost_only": true,
+      "local_only": true,
+      "provider": "ollama",
+      "model": "vega:latest"
+    },
+    {
+      "name": "cline-ollama-qwen",
+      "label": "Local Ollama (Qwen 2.5 3B)",
+      "type": "cline_cli",
+      "tier": "local_backup",
+      "tags": [
+        "local",
+        "ollama"
+      ],
+      "command": "node",
+      "args": [
+        "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
+        "--config",
+        "C:\\Users\\heman\\AI-Agent-Orchestrator\\cline-ollama-config",
+        "--json",
+        "--provider",
+        "ollama",
+        "--model",
+        "qwen2.5:3b",
+        "--auto-approve",
+        "false"
+      ],
+      "timeout_seconds": 900,
+      "enabled": true,
+      "zero_cost_only": true,
+      "local_only": true,
+      "provider": "ollama",
+      "model": "qwen2.5:3b"
+    },
+    {
+      "name": "cline-ollama-coder",
+      "label": "Local Ollama (Qwen Coder Backup 3B)",
+      "type": "cline_cli",
+      "tier": "local_last_resort",
+      "tags": [
+        "local",
+        "ollama"
+      ],
+      "command": "node",
+      "args": [
+        "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
+        "--config",
+        "C:\\Users\\heman\\AI-Agent-Orchestrator\\cline-ollama-config",
+        "--json",
+        "--provider",
+        "ollama",
+        "--model",
+        "qwen2.5-coder-backup:3b",
+        "--auto-approve",
+        "false"
+      ],
+      "timeout_seconds": 900,
+      "enabled": true,
+      "zero_cost_only": true,
+      "local_only": true,
+      "provider": "ollama",
+      "model": "qwen2.5-coder-backup:3b"
+    },
+    {
+      "name": "cline-nvidia-evaluation",
+      "label": "Cline (NVIDIA Nemotron Evaluation)",
+      "type": "cline_cli",
+      "tier": "evaluation",
+      "tags": [
+        "evaluation",
+        "reasoning",
+        "coding"
+      ],
+      "command": "node",
+      "args": [
+        "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
+        "--json",
+        "--provider",
+        "nvidia",
+        "--model",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "--auto-approve",
+        "false"
+      ],
+      "timeout_seconds": 180,
+      "enabled": true,
+      "zero_cost_only": true
+    },
+    {
+      "name": "cline-cloudflare-glm47-flash",
+      "label": "Cloudflare Workers AI (GLM-4.7-Flash)",
+      "type": "cline_cli",
+      "provider": "cloudflare",
+      "model": "@cf/zai-org/glm-4.7-flash",
+      "tier": "general",
+      "tags": [
+        "coding",
+        "reasoning",
+        "multistep"
+      ],
+      "command": "node",
+      "args": [
+        "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
+        "--json",
+        "--provider",
+        "openai-compatible",
+        "--model",
+        "@cf/zai-org/glm-4.7-flash",
+        "--auto-approve",
+        "false"
+      ],
+      "timeout_seconds": 900,
+      "enabled": true,
+      "zero_cost_only": true
+    },
+    {
+      "name": "cline-zai-glm",
+      "label": "Z.AI (GLM-4.5-Flash)",
+      "type": "cline_cli",
+      "provider": "zai",
+      "model": "glm-4.5-flash",
+      "tier": "general",
+      "tags": [
+        "coding",
+        "reasoning"
+      ],
+      "command": "node",
+      "args": [
+        "C:\\Users\\heman\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline",
+        "--json",
+        "--provider",
+        "zai",
+        "--model",
+        "glm-4.5-flash",
+        "--auto-approve",
+        "false"
+      ],
+      "timeout_seconds": 900,
+      "enabled": true,
+      "zero_cost_only": true
+    }
+  ],
+  "ollama": {
+    "model": "qwen2.5-coder-backup:3b",
+    "api_url": "http://127.0.0.1:11434/api/chat",
+    "timeout_seconds": 180,
+    "role": "Local Ollama coding is handled by cline-ollama-local after eligible cloud routes; the direct Ollama API remains the final text-only recovery-plan fallback."
+  },
+  "safety": {
+    "paid_fallback": false,
+    "auto_approve_tools": false,
+    "persist_tool_approvals": false,
+    "continue_after_user_denial": false,
+    "project_mutation_requires_confirmation": true
+  },
+  "relay_settings": {
+    "enable_midstream_relay": true,
+    "enable_circuit_breaker": true,
+    "default_cooldown_seconds": 180,
+    "show_relay_badge": true
+  }
 }

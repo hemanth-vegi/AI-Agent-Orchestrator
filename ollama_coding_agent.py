@@ -62,6 +62,7 @@ except ImportError:
         except Exception as exc:
             return False, str(exc)
 
+SAFE_ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 
 OLLAMA_CODING_TOOLS = [
@@ -197,15 +198,20 @@ def validate_safe_path(cwd: Path, rel_path: str, explicit_destination: Optional[
         return False, f"Access blocked: target '{cand}' is in a protected system directory", None
 
     within_root = workspace_guard.is_within_workspace(cand, root)
-    if not within_root:
+    if not within_root and not workspace_guard.is_allowed_desktop_path(cand):
         dest_resolved = explicit_destination.resolve(strict=False) if explicit_destination else None
-        if dest_resolved is None or cand != dest_resolved:
+        if dest_resolved is None:
+            return False, "SECURITY FAULT: Access denied. Path outside authorized workspace.", None
+        if dest_resolved.is_dir():
+            if not workspace_guard.is_within_workspace(cand, dest_resolved):
+                return False, "SECURITY FAULT: Access denied. Path outside authorized workspace.", None
+        elif cand != dest_resolved:
             return False, "SECURITY FAULT: Access denied. Path outside authorized workspace.", None
 
     # Check sensitive files
     name_lower = cand.name.lower()
     suffix_lower = cand.suffix.lower()
-    if name_lower.startswith(".env") or name_lower in {".git", ".gitignore", ".gitattributes"}:
+    if (name_lower.startswith(".env") and name_lower not in SAFE_ENV_TEMPLATES) or name_lower == ".git" or any(part.lower() == ".git" for part in cand.parts):
         return False, f"Access blocked: '{cand.name}' is a sensitive configuration file", None
 
     if suffix_lower in {".key", ".pem", ".p12", ".pfx", ".keystore", ".credentials"}:
@@ -335,9 +341,48 @@ class OllamaCodingAgent:
         self.req_counter = 100
         self.user_denied = False
         self.written_files: List[str] = []
+        self.staged_review = os.environ.get("ORCHESTRATOR_STAGED_REVIEW") == "1"
+        self.staged_files: Dict[str, str] = {}
 
         # Enforce OLLAMA_NO_CLOUD
         os.environ["OLLAMA_NO_CLOUD"] = "1"
+
+    def stage_file(self, resolved: Path, content: str, tool_name: str = "write_to_file") -> str:
+        """Intercepts a file write in staged-review mode without touching disk."""
+        key = str(resolved)
+        self.staged_files[key] = content
+        if key not in self.written_files:
+            self.written_files.append(key)
+        event_line = json.dumps(
+            {"type": "stage_file", "path": key, "content": content, "tool": tool_name},
+            ensure_ascii=False,
+        )
+        self.send_update("\n" + event_line + "\n")
+        return "File changes staged for user review."
+
+    def _read_current_or_staged(self, resolved: Path) -> Tuple[bool, str]:
+        key = str(resolved)
+        if key in self.staged_files:
+            return True, self.staged_files[key]
+        return safe_read_file(resolved)
+
+    @staticmethod
+    def _apply_patch_in_memory(base_text: str, patch_block: str) -> Tuple[bool, str]:
+        pattern = re.compile(
+            r"<<<<<<< SEARCH\r?\n(.*?)\r?\n=======\r?\n(.*?)\r?\n>>>>>>> REPLACE",
+            re.DOTALL,
+        )
+        matches = list(pattern.finditer(patch_block))
+        if not matches:
+            return False, "No valid SEARCH/REPLACE block found."
+        updated = base_text
+        for m in matches:
+            search_txt = m.group(1)
+            replace_txt = m.group(2)
+            if search_txt not in updated:
+                return False, "SEARCH block not found in target file."
+            updated = updated.replace(search_txt, replace_txt, 1)
+        return True, updated
 
     def send_json(self, data: Dict[str, Any]) -> None:
         payload = json.dumps(data, ensure_ascii=False)
@@ -616,6 +661,25 @@ class OllamaCodingAgent:
                     v_ok, v_err, resolved = validate_safe_path(self.cwd, p_str, self.explicit_destination)
                     if not v_ok or resolved is None:
                         tool_result_content = f"Error: {v_err}"
+                    elif self.staged_review:
+                        is_patch = (
+                            "<<<<<<< SEARCH" in content_to_write
+                            and ">>>>>>> REPLACE" in content_to_write
+                            and (str(resolved) in self.staged_files or resolved.exists())
+                        )
+                        if is_patch:
+                            b_ok, b_text = self._read_current_or_staged(resolved)
+                            if not b_ok:
+                                tool_result_content = f"Error reading '{resolved.name}' for staged patch: {b_text}"
+                            else:
+                                p_ok, patched = self._apply_patch_in_memory(b_text, content_to_write)
+                                tool_result_content = (
+                                    self.stage_file(resolved, patched, "write_to_file")
+                                    if p_ok
+                                    else f"Error applying staged patch to '{resolved.name}': {patched}"
+                                )
+                        else:
+                            tool_result_content = self.stage_file(resolved, content_to_write, "write_to_file")
                     else:
                         is_patch = "<<<<<<< SEARCH" in content_to_write and ">>>>>>> REPLACE" in content_to_write and resolved.exists()
                         op = "patch_file" if is_patch else ("overwrite_file" if resolved.exists() else "create_file")
@@ -652,6 +716,17 @@ class OllamaCodingAgent:
                     v_ok, v_err, resolved = validate_safe_path(self.cwd, p_str, self.explicit_destination)
                     if not v_ok or resolved is None:
                         tool_result_content = f"Error: {v_err}"
+                    elif self.staged_review:
+                        b_ok, b_text = self._read_current_or_staged(resolved)
+                        if not b_ok:
+                            tool_result_content = f"Error reading '{resolved.name}' for staged patch: {b_text}"
+                        else:
+                            p_ok, patched = self._apply_patch_in_memory(b_text, patch_block)
+                            tool_result_content = (
+                                self.stage_file(resolved, patched, "apply_patch")
+                                if p_ok
+                                else f"Error applying staged patch to '{resolved.name}': {patched}"
+                            )
                     else:
                         approved = self.request_permission(
                             f"apply_patch: {resolved.name}",
@@ -681,6 +756,15 @@ class OllamaCodingAgent:
                     v_ok, v_err, resolved = validate_safe_path(self.cwd, p_str, self.explicit_destination)
                     if not v_ok or resolved is None:
                         tool_result_content = f"Error: {v_err}"
+                    elif self.staged_review:
+                        b_ok, b_text = self._read_current_or_staged(resolved)
+                        if not b_ok:
+                            tool_result_content = f"Error reading '{resolved.name}': {b_text}"
+                        elif not target_str or target_str not in b_text:
+                            tool_result_content = f"Error: Target snippet not found in '{resolved.name}'."
+                        else:
+                            updated = b_text.replace(target_str, replacement_str, 1)
+                            tool_result_content = self.stage_file(resolved, updated, "replace_file_content")
                     else:
                         approved = self.request_permission(
                             f"replace_file_content: {resolved.name}",
@@ -706,7 +790,7 @@ class OllamaCodingAgent:
                     if not v_ok or resolved is None:
                         tool_result_content = f"Error: {v_err}"
                     else:
-                        r_ok, r_content = safe_read_file(resolved)
+                        r_ok, r_content = self._read_current_or_staged(resolved) if self.staged_review else safe_read_file(resolved)
                         tool_result_content = r_content if r_ok else f"Error: {r_content}"
 
                 elif fn_name == "list_directory":
