@@ -2,6 +2,9 @@
 """Automated regression test suite for Orchestrator MCP stdio server."""
 
 import json
+import tempfile
+import shutil
+import os
 import subprocess
 import sys
 import unittest
@@ -13,9 +16,21 @@ SERVER_SCRIPT = APP_DIR / "orchestrator_mcp_server.py"
 
 class TestOrchestratorMCP(unittest.TestCase):
     def setUp(self):
+        # Run a copy, so the async launch below cannot touch the live state, run lock or providers.
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        app = Path(temp.name) / "app"
+        self.project = Path(temp.name) / "project"
+        app.mkdir()
+        self.project.mkdir()
+        for source in (*APP_DIR.glob("*.py"), APP_DIR / "config.json"):
+            if not source.name.startswith("test_"):
+                shutil.copy(source, app)
+        env = {k: v for k, v in os.environ.items() if not k.endswith(("_API_KEY", "_TOKEN"))}
         self.proc = subprocess.Popen(
-            [sys.executable, "-u", str(SERVER_SCRIPT)],
-            cwd=str(APP_DIR),
+            [sys.executable, "-u", str(app / SERVER_SCRIPT.name)],
+            cwd=str(app),
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -115,6 +130,7 @@ class TestOrchestratorMCP(unittest.TestCase):
                 "arguments": {
                     "task": "Test async launch pattern",
                     "async_mode": True,
+                    "project_dir": str(self.project),
                     "preferred_agent": "cline-ollama-coder",
                 },
             },

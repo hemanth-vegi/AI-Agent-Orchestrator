@@ -4,8 +4,11 @@ import * as fsSync from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import * as crypto from "node:crypto";
+import { describeAgentStep, describeTarget, STARTING_STEP_ID } from "./liveTurn";
+import { terminateChildProcessTree } from "./processControl";
 
 const MAX_OUTPUT_CHARS = 1_000_000;
+const TELEMETRY_LINES = /^\{"type": ?"(?:agent_step|text_delta|token_usage)"[^\n]*\n/gm;
 const SECRET_PATTERNS = [
   /(--?(?:api[_-]?key|access[_-]?token|secret|password|authorization)\s+)\S+/gi,
   /\bsk-or-v1-[A-Za-z0-9_-]{10,}\b/gi,
@@ -50,18 +53,23 @@ export type ActivityStepKind =
   | "delete"
   | "run"
   | "progress"
+  | "route"
+  | "failover"
   | "info";
 
 export interface ActivityStep {
   id: string;
   kind: ActivityStepKind;
   label: string;
+  /** Short secondary text, such as the model id or the failure reason. */
+  detail?: string;
   path?: string;
   outsideWorkspace?: boolean;
   command?: string;
   exitCode?: number;
   outputPreview?: string;
-  status: "running" | "done" | "error";
+  status: "running" | "done" | "error" | "warning";
+  elapsedMs?: number;
   timestamp?: string;
 }
 
@@ -122,6 +130,9 @@ export interface TokenUsageEvent {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  /** Only a "final" event is a finished request; the others are running estimates of the same request. */
+  phase: "preflight" | "streaming" | "final";
+  estimated: boolean;
 }
 
 export interface ProviderErrorEvent {
@@ -217,6 +228,8 @@ export interface OrchestratorRunOptions {
   onAgentProgress?: (summary: string) => void;
   onTargetVerified?: (summary: string) => void;
   onTextChunk?: (chunk: string) => void;
+  /** Raw model text as it is generated. The cleaned text follows through onTextChunk. */
+  onTextDelta?: (delta: string) => void;
   onToolPrompt?: (prompt: { id: string; command: string }) => Promise<boolean>;
   onEditorBufferHandoff?: (request: { agent: string; provider: string; model: string; file: string }) => Promise<"send" | "omit" | "stop">;
   onApproval: (request: ApprovalRequest) => Promise<number | null>;
@@ -237,6 +250,10 @@ export type ChangedFile = {
   deletions?: number;
   outsideWorkspace?: boolean;
   displayPath?: string;
+  /** "pending" is staged and not on disk yet. Absent when there is nothing to accept or revert. */
+  review?: "pending" | "accepted" | "reverted";
+  /** An accepted file whose earlier content can still be restored. */
+  undoable?: boolean;
 };
 
 /**
@@ -333,6 +350,7 @@ export function dedupeChangedFiles(files: ChangedFile[], workspaceRoot?: string)
       ...(typeof file.deletions === "number" ? { deletions: file.deletions } : {}),
       ...(typeof file.outsideWorkspace === "boolean" ? { outsideWorkspace: file.outsideWorkspace } : {}),
       ...(typeof file.displayPath === "string" ? { displayPath: file.displayPath } : {}),
+      ...(file.review ? { review: file.review, undoable: file.undoable === true } : {}),
     };
     if (existingIndex !== undefined) {
       const prev = result[existingIndex];
@@ -1067,7 +1085,7 @@ function describeStatus(text: string): string | undefined {
   if (/AGENT PERMISSION REQUEST/.test(text)) return "Waiting for one-time tool approval";
   const trying = text.match(/===== TRYING (.+?) =====/);
   if (trying) return `Running ${trying[1]}`;
-  if (/requested handoff; capturing state/.test(text)) return "Agent handed off; preserving context";
+  if (/requested handoff; capturing structured checkpoint/.test(text)) return "Agent handed off; preserving context";
   if (/Shared quota exhausted/.test(text)) return "Provider quota exhausted; skipping that provider pool";
   if (/Provider\/model failure detected/.test(text)) return "Provider/model failed; trying the next eligible route";
   if (/Task marked complete by/.test(text)) return "Orchestrator completed the task";
@@ -1392,7 +1410,7 @@ export async function runOrchestratorTask(
         .then(() => handlePrompt(first!.type, absoluteStart, protocol))
         .catch((error: unknown) => {
           child.stdin?.end();
-          if (child.exitCode === null) child.kill();
+          terminateChildProcessTree(child);
           throw error;
         });
     }
@@ -1407,29 +1425,31 @@ export async function runOrchestratorTask(
     const emitActivity = (
       kind: ActivityStep["kind"],
       label: string,
-      extra: Partial<Omit<ActivityStep, "id" | "kind" | "label">> = {},
+      extra: Partial<Omit<ActivityStep, "kind" | "label">> = {},
     ): void => {
       if (!options.onActivityStep) return;
       const stepPath = extra.path;
       const outside = stepPath ? (extra.outsideWorkspace ?? isPathOutsideWorkspace(stepPath, projectPath)) : undefined;
       options.onActivityStep({
-        id: `step-${++nextStepId}`,
+        id: extra.id || `step-${++nextStepId}`,
         kind,
         label: redactSecrets(label),
+        detail: extra.detail ? redactSecrets(extra.detail) : undefined,
         path: stepPath,
         outsideWorkspace: outside,
         command: extra.command ? redactSecrets(extra.command) : undefined,
         exitCode: extra.exitCode,
         outputPreview: extra.outputPreview ? redactSecrets(extra.outputPreview).slice(0, 1200) : undefined,
         status: extra.status ?? "done",
+        elapsedMs: extra.elapsedMs,
         timestamp: extra.timestamp ?? new Date().toISOString(),
       });
     };
 
     emitActivity(
       "thinking",
-      options.executionMode === "plan" ? "Thinking / Planning" : "Thinking / Analyzing request",
-      { status: "running" },
+      options.executionMode === "plan" ? "Starting the planner" : "Starting the agent",
+      { id: STARTING_STEP_ID, status: "running" },
     );
 
     const processOutputForUi = (chunk: string): void => {
@@ -1537,7 +1557,7 @@ export async function runOrchestratorTask(
               const disp = formatDisplayFilePath(parsed.path, projectPath);
               emitActivity(
                 existed ? "edit" : "create",
-                `${existed ? "Editing" : "Creating"} ${disp.displayPath}`,
+                `${existed ? "Edited" : "Created"} ${disp.displayPath}`,
                 { path: path.resolve(parsed.path), outsideWorkspace: disp.outsideWorkspace, status: "done" },
               );
               options.onStageFile?.(parsed.path, parsed.content);
@@ -1563,7 +1583,8 @@ export async function runOrchestratorTask(
             const parsed = JSON.parse(trimmed);
             if (parsed && typeof parsed === "object" && parsed.type === "target_destination") {
               const summary = String(parsed.summary || "");
-              emitActivity("info", summary || "Resolved target destination", { status: "done" });
+              const row = describeTarget(summary);
+              if (row) emitActivity("info", row.label, row);
               options.onTargetDestination?.(summary);
               continue;
             }
@@ -1576,7 +1597,8 @@ export async function runOrchestratorTask(
             const parsed = JSON.parse(trimmed);
             if (parsed && typeof parsed === "object" && parsed.type === "agent_progress") {
               const summary = String(parsed.summary || "");
-              if (summary) {
+              // Routing and handoff notes repeat what the route step and the failover event report.
+              if (summary && !/Routing task to|handed off/i.test(summary)) {
                 emitActivity("progress", summary, { status: "running" });
               }
               options.onAgentProgress?.(summary);
@@ -1591,9 +1613,8 @@ export async function runOrchestratorTask(
             const parsed = JSON.parse(trimmed);
             if (parsed && typeof parsed === "object" && parsed.type === "target_verified") {
               const summary = String(parsed.summary || "");
-              if (summary) {
-                emitActivity("info", summary, { status: "done" });
-              }
+              const row = describeTarget(summary);
+              if (row) emitActivity("info", row.label, row);
               options.onTargetVerified?.(summary);
               continue;
             }
@@ -1656,8 +1677,8 @@ export async function runOrchestratorTask(
           try {
             const parsed = JSON.parse(trimmed);
             if (parsed && typeof parsed === "object" && parsed.type === "token_usage") {
-              const promptTokens = Number(parsed.prompt_tokens || 0) || 0;
-              const completionTokens = Number(parsed.completion_tokens || 0) || 0;
+              const promptTokens = Number(parsed.input_tokens ?? parsed.prompt_tokens) || 0;
+              const completionTokens = Number(parsed.output_tokens ?? parsed.completion_tokens) || 0;
               const totalTokens = Number(parsed.total_tokens || 0) || (promptTokens + completionTokens);
               options.onTokenUsage?.({
                 agent: redactSecrets(String(parsed.agent || "")),
@@ -1666,6 +1687,40 @@ export async function runOrchestratorTask(
                 promptTokens,
                 completionTokens,
                 totalTokens,
+                phase: parsed.phase === "preflight" || parsed.phase === "streaming" ? parsed.phase : "final",
+                estimated: parsed.estimated === true,
+              });
+              continue;
+            }
+          } catch {
+            // Not valid JSON
+          }
+        }
+        if (trimmed.startsWith("{") && trimmed.includes('"text_delta"')) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === "object" && parsed.type === "text_delta") {
+              options.onTextDelta?.(redactSecrets(String(parsed.delta || "")));
+              continue;
+            }
+          } catch {
+            // Not valid JSON
+          }
+        }
+        if (trimmed.startsWith("{") && trimmed.includes('"agent_step"')) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === "object" && parsed.type === "agent_step") {
+              const step = describeAgentStep({
+                kind: String(parsed.kind || ""),
+                label: String(parsed.label || parsed.kind || ""),
+                detail: String(parsed.detail || ""),
+                status: parsed.status === "running" || parsed.status === "error" ? parsed.status : "done",
+              });
+              emitActivity(step.kind, step.label, {
+                ...step,
+                id: String(parsed.id || ""),
+                elapsedMs: typeof parsed.elapsed_ms === "number" ? parsed.elapsed_ms : undefined,
               });
               continue;
             }
@@ -1720,7 +1775,7 @@ export async function runOrchestratorTask(
           const readMatch = trimmed.match(/@@READ:([^@\r\n]+)@@/i);
           if (readMatch) {
             const disp = formatDisplayFilePath(readMatch[1].trim(), projectPath);
-            emitActivity("read", `Reading ${disp.displayPath}`, {
+            emitActivity("read", `Read ${disp.displayPath}`, {
               path: readMatch[1].trim(),
               outsideWorkspace: disp.outsideWorkspace,
               status: "done",
@@ -1729,7 +1784,7 @@ export async function runOrchestratorTask(
           const listMatch = trimmed.match(/@@LIST:([^@\r\n]+)@@/i);
           if (listMatch) {
             const disp = formatDisplayFilePath(listMatch[1].trim(), projectPath);
-            emitActivity("read", `Listing ${disp.displayPath}`, {
+            emitActivity("read", `Listed ${disp.displayPath}`, {
               path: listMatch[1].trim(),
               outsideWorkspace: disp.outsideWorkspace,
               status: "done",
@@ -1746,7 +1801,7 @@ export async function runOrchestratorTask(
         if (createdMatch) {
           const rawTarget = createdMatch[1].trim();
           const disp = formatDisplayFilePath(rawTarget, projectPath);
-          emitActivity("create", `Creating ${disp.displayPath}`, {
+          emitActivity("create", `Created ${disp.displayPath}`, {
             path: rawTarget,
             outsideWorkspace: disp.outsideWorkspace,
             status: "done",
@@ -1756,7 +1811,7 @@ export async function runOrchestratorTask(
         if (modifiedMatch) {
           const rawTarget = modifiedMatch[1].trim();
           const disp = formatDisplayFilePath(rawTarget, projectPath);
-          emitActivity("edit", `Editing ${disp.displayPath}`, {
+          emitActivity("edit", `Edited ${disp.displayPath}`, {
             path: rawTarget,
             outsideWorkspace: disp.outsideWorkspace,
             status: "done",
@@ -1792,15 +1847,26 @@ export async function runOrchestratorTask(
       }
     };
 
-    const appendOutput = (chunk: string): void => {
+    let heldLine = "";
+    // Live progress events repeat the answer many times over, so they must not use up the output limit.
+    const withoutTelemetry = (chunk: string): string => {
+      const text = heldLine + chunk;
+      const lastLine = text.slice(text.lastIndexOf("\n") + 1);
+      heldLine = lastLine.startsWith('{"type"') ? lastLine : "";
+      return text.slice(0, text.length - heldLine.length).replace(TELEMETRY_LINES, "");
+    };
+
+    const appendOutput = (rawChunk: string): void => {
+      if (options.uiMode) {
+        processOutputForUi(rawChunk);
+      }
+      const chunk = options.uiMode ? withoutTelemetry(rawChunk) : rawChunk;
+      if (!chunk) return;
       output += chunk;
       if (output.length > MAX_OUTPUT_CHARS) {
         output = output.slice(-MAX_OUTPUT_CHARS);
         outputLimitExceeded = true;
-        child.kill();
-      }
-      if (options.uiMode) {
-        processOutputForUi(chunk);
+        terminateChildProcessTree(child);
       }
       publishVisibleOutput(chunk);
       const safeChunk = redactSecrets(stripProtocolEvents(chunk));

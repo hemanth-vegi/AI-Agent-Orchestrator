@@ -66,6 +66,8 @@ class FakeElement {
   }
 
   appendChild(node: FakeElement): FakeElement {
+    // Like the real DOM, adding a node again moves it.
+    node.parentNode?.removeChild(node);
     node.parentNode = this;
     this.children.push(node);
     this.lastElementChild = node;
@@ -315,7 +317,8 @@ test("webview renders diagnostic banner + Reset State, target path bar, activity
       source: "workspace",
     },
   });
-  assert.equal(getOrCreate("target-path-value").textContent, "C:\\ai-video-studio");
+  assert.equal(getOrCreate("target-path-value").textContent, "ai-video-studio");
+  assert.match(getOrCreate("target-path-value").title, /C:\\ai-video-studio/);
 
   // Live activity timeline + Files Changed card with Outside workspace tag & line counts
   onMessage({ data: { type: "streamStart" } });
@@ -380,6 +383,83 @@ test("webview renders diagnostic banner + Reset State, target path bar, activity
   const rowActions = card.children[1].children[1];
   assert.deepEqual(
     rowActions.children.map((b) => b.textContent),
-    ["Open File", "View Diff", "Reveal in Explorer"],
+    ["Open", "Diff"],
   );
+  rowInfo.children[2].click();
+  assert.equal(posted[posted.length - 1].type, "revealInExplorer");
+});
+
+test("page uses only local, nonce-protected code and no blocking dialogs", () => {
+  const { html } = setupWebview();
+  assert.doesNotMatch(html, /\son[a-z]+\s*=\s*["']/i, "no inline event handlers");
+  assert.doesNotMatch(html, /\sstyle\s*=\s*["']/i, "no inline styles");
+  assert.doesNotMatch(html, /<(?:link|script)[^>]+(?:href|src)=/i);
+  assert.doesNotMatch(html, /\burl\(|@import|codicon/);
+  assert.match(html, /default-src 'none'; style-src [^;]*'nonce-nonce-ux-test'; script-src 'nonce-nonce-ux-test';/);
+
+  const source = path.resolve(__dirname, "..", "..", "src");
+  for (const name of ["extension.ts", "webviewScript.ts"]) {
+    const code = readFileSync(path.join(source, name), "utf8");
+    assert.doesNotMatch(code, /modal:\s*true|await\s+vscode\.window\.showWarningMessage|window\.(?:prompt|confirm|alert)\(/, name);
+  }
+});
+
+test("live card, token strip, and Send button follow a turn from start to finish", () => {
+  const { getOrCreate, onMessage, posted } = setupWebview();
+  const tokens = (total: number, estimated: boolean) => ({ input: total - 10, output: 10, total, estimated });
+
+  onMessage({ data: { type: "busy", value: true } });
+  onMessage({ data: { type: "streamStart", startedAt: Date.now() } });
+  assert.equal((getOrCreate("empty-state") as any).hidden, true);
+  assert.equal(getOrCreate("send").classList.contains("is-running"), true);
+  assert.equal(getOrCreate("new-chat-btn").disabled, true);
+
+  onMessage({ data: { type: "activeModel", info: { provider: "openrouter", model: "nvidia/nemotron" } } });
+  onMessage({ data: { type: "tokenUsage", totals: { turn: tokens(1400, true), session: tokens(5200, true) } } });
+  onMessage({ data: { type: "activityStep", steps: [{ id: "r", kind: "route", label: "Routed to OpenRouter", status: "done" }] } });
+  onMessage({ data: { type: "streamPreview", text: "Hello **wor" } });
+
+  const article = getOrCreate("messages").children[0];
+  const card = article.children[1];
+  assert.equal(card.open, true);
+  assert.match(card.children[0].children[1].textContent, /^Working · \d+\.\ds · OpenRouter · ~1\.4k tok$/);
+  const rows = () => card.children[1].children.map((row) => row.children[0].children[1].textContent);
+  assert.deepEqual(rows(), ["Routed to OpenRouter", "Writing response..."]);
+  assert.equal(getOrCreate("telemetry-turn").textContent, "Turn: ~1.4k");
+
+  getOrCreate("send").click();
+  assert.equal(posted[posted.length - 1].type, "stop");
+
+  onMessage({
+    data: {
+      type: "streamEnd",
+      text: "Hello **world**",
+      turn: { outcome: "completed", durationMs: 6800, tokens: tokens(1900, false) },
+      activitySteps: [{ id: "r", kind: "route", label: "Routed to OpenRouter", status: "done" }],
+    },
+  });
+  onMessage({ data: { type: "busy", value: false } });
+  assert.equal(card.open, false);
+  assert.equal(card.children[0].children[1].textContent, "Completed in 6.8s · 1 step · 1.9k tok");
+  assert.match(article.children[2].innerHTML, /<strong>world<\/strong>/);
+  assert.equal(getOrCreate("send").classList.contains("is-running"), false);
+});
+
+test("staged files offer Accept and Revert until a decision is made", () => {
+  const { getOrCreate, onMessage, posted } = setupWebview();
+  onMessage({ data: { type: "streamStart" } });
+  onMessage({
+    data: { type: "streamEnd", text: "Done.", filesChanged: [{ path: "a.py", status: "modified", additions: 3, deletions: 1, review: "pending" }] },
+  });
+  const box = getOrCreate("messages").children[0].children.find((c) => c.className === "changed-files-box")!;
+  const buttons = () => box.children[1].children[1].children;
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Open", "Diff", "Accept", "Revert"]);
+  buttons()[2].click();
+  assert.equal(posted[posted.length - 1].type, "acceptFile");
+  assert.equal(posted[posted.length - 1].path, "a.py");
+
+  onMessage({ data: { type: "fileReview", path: "a.py", review: "accepted", undoable: true } });
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Open", "Diff", "Revert", "Accepted"]);
+  onMessage({ data: { type: "streamStart" } });
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Open", "Diff", "Accepted"]);
 });

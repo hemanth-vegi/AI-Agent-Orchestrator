@@ -125,6 +125,7 @@ def _run_case(root: Path, case_name: str, mode: str, *, approve: bool,
         "provider_policy.py",
         "workspace_guard.py",
         "orchestrator_runtime.py",
+        "provider_streaming.py",
     ):
         shutil.copy2(SOURCE / name, app / name)
     mock = app / "mock_acp.py"

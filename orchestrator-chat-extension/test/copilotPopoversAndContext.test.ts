@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { createWebviewHtml } from "../src/webviewContent";
@@ -169,7 +172,7 @@ test("HTML contains unified Workflow/Policy popover, model optimizer, banner, an
   assert.doesNotMatch(html, /Ctrl\+Shift\+I/);
   assert.match(html, /data-policy="ask_before_edits"/);
   assert.match(html, /data-policy="auto_approve_safe"/);
-  assert.match(html, /Ask Before Edits/);
+  assert.match(html, /Ask First/);
   assert.match(html, /Auto-Approve Safe/);
   assert.doesNotMatch(html, /data-exec="autopilot"|data-perm="safe_auto"/);
   assert.match(html, /id="mode-policy-trigger"/);
@@ -186,18 +189,15 @@ test("HTML contains unified Workflow/Policy popover, model optimizer, banner, an
   // Telemetry bar & synced Model Optimizer popover
   assert.match(html, /id="telemetry-bar"/);
   assert.match(html, /id="telemetry-model-pill"/);
-  assert.match(html, /id="telemetry-tokens-pill"/);
+  assert.match(html, /id="telemetry-turn"/);
+  assert.match(html, /id="telemetry-session"/);
   assert.match(html, /id="model-optimizer-popover"/);
   assert.match(html, /data-tier="standard"/);
   assert.match(html, /data-tier="high"/);
   assert.match(html, /data-tier="max"/);
-  assert.match(html, /data-agent="cline-gemini-flash"/);
-  assert.match(html, /data-agent="cline-groq-llama3"/);
-  assert.match(html, /data-agent="cline-free-router"/);
-  assert.match(html, /data-agent="cline-cohere-direct"/);
-  assert.match(html, /Cohere API \(Command R 2024\)/);
-  assert.match(html, /data-agent="cline-ollama-vega"/);
-  assert.match(html, /data-agent="cline-ollama-coder"/);
+  // Models come from config.json at run time, so none is written into the page.
+  assert.match(html, /id="preferred-agent-list"/);
+  assert.doesNotMatch(html, /data-agent="cline-/);
 
   // Toolbar triggers & settings
   assert.match(html, /id="settings-btn"/);
@@ -246,16 +246,20 @@ test("telemetry bar updates live model and token counts, and failover/error noti
       info: { agent: "cline-groq-llama3", label: "Groq (Llama 3.3 70B)", provider: "groq", model: "llama-3.3-70b-versatile" },
     },
   });
-  assert.match(getExtra("telemetry-model-pill").textContent, /groq \/ llama-3\.3-70b-versatile/);
+  assert.match(getExtra("telemetry-model-pill").textContent, /^Groq · llama-3\.3-70b-versatile$/);
 
   onMessage({
     data: {
       type: "tokenUsage",
-      totals: { promptTokens: 900, completionTokens: 500, totalTokens: 1400 },
+      totals: {
+        turn: { input: 900, output: 500, total: 1400, estimated: false },
+        session: { input: 4000, output: 1200, total: 5200, estimated: true },
+      },
     },
   });
-  assert.match(getExtra("telemetry-tokens-pill").textContent, /1\.4k/);
-  assert.match(getExtra("telemetry-tokens-pill").textContent, /900 in \/ 500 out/);
+  assert.equal(getExtra("telemetry-turn").textContent, "Turn: 1.4k");
+  assert.equal(getExtra("telemetry-turn-split").textContent, "(900 in / 500 out)");
+  assert.equal(getExtra("telemetry-session").textContent, "Session: ~5.2k");
 
   onMessage({
     data: {
@@ -276,7 +280,7 @@ test("telemetry bar updates live model and token counts, and failover/error noti
   });
   assert.equal(messages.children.length, 1);
   assert.match(messages.children[0].className, /inline-notice-failover/);
-  assert.match(messages.children[0].children[0].textContent, /openrouter 429 → switched to groq llama-3\.3-70b-versatile/);
+  assert.match(messages.children[0].children[0].textContent, /^OpenRouter 429 → Groq$/);
 });
 
 test("session rename button posts requestRenameSession round-trip instead of window.prompt", () => {
@@ -317,10 +321,22 @@ test("availableModels populates preferred-agent-list dynamically", () => {
   assert.equal(list.children[1].dataset.agent, "cline-cohere-direct");
 });
 
-test("loadEnabledModelsFromConfig filters disabled models and fixes Cohere label", () => {
+test("loadEnabledModelsFromConfig filters disabled models and keeps configured labels", () => {
   const { loadEnabledModelsFromConfig } = require("../src/chatBackend");
-  const models = loadEnabledModelsFromConfig("C:\\Users\\heman\\AI-Agent-Orchestrator\\orchestrator.py");
-  assert.ok(models.length > 0);
+  const dir = mkdtempSync(join(tmpdir(), "orchestrator-models-"));
+  let models: any[];
+  try {
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ agents: [
+      { name: "kiro", enabled: false },
+      { name: "copilot", enabled: false },
+      { name: "cline-ling-3.0-flash", enabled: false },
+      { name: "cline-cohere-direct", enabled: true, label: "Cohere API (Command R 2024)" },
+    ] }));
+    models = loadEnabledModelsFromConfig(join(dir, "orchestrator.py"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.equal(models.length, 1);
   assert.equal(models.some((m: any) => m.id === "copilot"), false);
   assert.equal(models.some((m: any) => m.id === "kiro"), false);
   assert.equal(models.some((m: any) => m.id === "cline-ling-3.0-flash"), false);
@@ -347,10 +363,10 @@ test("handles activeEditor opt-in pill and submits includeActiveEditor false unt
   });
 
   const activePill = getExtra("active-editor-pill");
-  assert.equal(activePill.style.display, "inline-flex");
+  assert.equal((activePill as any).hidden, false);
   const activeLabel = getExtra("active-editor-pill-label");
-  assert.match(activeLabel.textContent, /Include active file: orchestrator\.py:10-25/);
-  assert.equal(activePill.classList.contains("disabled"), true);
+  assert.match(activeLabel.textContent, /^\+ Active file: orchestrator\.py:10-25/);
+  assert.equal(activePill.classList.contains("active-pill"), false);
 
   // Files attached notification
   onMessage({
@@ -389,8 +405,8 @@ test("handles activeEditor opt-in pill and submits includeActiveEditor false unt
 
   // Toggle active editor pill ON -> next send has includeActiveEditor true
   activePill.listeners.get("click")?.();
-  assert.equal(activePill.classList.contains("disabled"), false);
-  assert.match(activeLabel.textContent, /Active file: orchestrator\.py:10-25/);
+  assert.equal(activePill.classList.contains("active-pill"), true);
+  assert.match(activeLabel.textContent, /✓ Active file: orchestrator\.py:10-25/);
   prompt.value = "Explain active file";
   send.listeners.get("click")?.();
   const secondSend = posted.filter((p) => p.type === "send")[1];
@@ -439,11 +455,8 @@ test("renders modified file chips and triggers openFile and openDiff", () => {
   assert.equal(posted[posted.length - 1].type, "openDiff");
   assert.equal(posted[posted.length - 1].path, "fibonacci.py");
 
-  // Click Reveal in Explorer reveals file
-  const revealBtn = actions.children[2];
-  revealBtn.listeners.get("click")?.();
-  assert.equal(posted[posted.length - 1].type, "revealInExplorer");
-  assert.equal(posted[posted.length - 1].path, "fibonacci.py");
+  // Without a known earlier version there is nothing to accept or revert
+  assert.equal(actions.children.length, 2);
 });
 
 test("resolveOrchestratorScriptPath resolves correctly and never looks in .vscode/extensions", () => {

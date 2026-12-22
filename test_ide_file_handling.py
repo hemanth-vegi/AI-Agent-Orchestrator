@@ -322,11 +322,15 @@ def test_distinguish_four_concepts(temp_workspace):
     assert ctx["resolution_source"] == "explicit_destination"
 
 
-def test_mcp_server_target_resolution(temp_workspace):
+def test_mcp_server_target_resolution(temp_workspace, tmp_path, monkeypatch):
     """Verifies that orchestrator_mcp_server correctly invokes target_resolver
 
     and updates payload_data without hardcoding AI-Agent-Workspace.
     """
+    # Offline stand-in: this test is about the target, not about a model's answer.
+    stub = tmp_path / "orchestrator_stub.py"
+    stub.write_text("print('offline')\n", encoding="utf-8")
+    monkeypatch.setattr(orchestrator_mcp_server, "ORCHESTRATOR_PATH", stub)
     active_file = {
         "name": "foo.py",
         "fsPath": str(temp_workspace / "foo.py"),
@@ -612,7 +616,9 @@ def test_chat_only_request_uses_local_ollama_without_tools(monkeypatch):
     assert "ask for clarification" in body["messages"][0]["content"]
 
 
-def test_run_short_circuits_chat_only_before_agent_dispatch(tmp_path, monkeypatch, capsys):
+def test_ask_run_uses_agent_chain_not_local_chat(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(orchestrator, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(orchestrator, "LOG_DIR", tmp_path / "logs")
     args = orchestrator.argparse.Namespace(
         task="hi",
         task_file=None,
@@ -636,7 +642,7 @@ def test_run_short_circuits_chat_only_before_agent_dispatch(tmp_path, monkeypatc
     monkeypatch.setattr(
         orchestrator,
         "read_config",
-        lambda: {"project_path": str(tmp_path), "ollama": {"model": "qwen2.5-coder-backup:3b"}},
+        lambda: {"project_path": str(tmp_path), "agents": [], "ollama": {"model": "qwen2.5-coder-backup:3b"}},
     )
     calls = []
 
@@ -646,9 +652,10 @@ def test_run_short_circuits_chat_only_before_agent_dispatch(tmp_path, monkeypatc
 
     monkeypatch.setattr(orchestrator, "run_local_chat_only", fake_chat)
 
-    assert orchestrator.run(args) == 0
-    assert calls and calls[0][0] == "hi"
-    assert "Hello!" in capsys.readouterr().out
+    # No eligible agent is configured, so the run stops at routing instead of silently going local.
+    assert orchestrator.run(args) == 2
+    assert calls == []
+    assert "zero-cost route allowlist" in capsys.readouterr().out
 
 
 
@@ -774,11 +781,13 @@ def test_external_active_editor_file_allowed(tmp_path):
     assert ctx["effective_working_dir"] == onedrive_dir.resolve()
 
 
-def test_extract_changed_files_suppressed_for_untitled_and_chat_only(temp_workspace):
+def test_extract_changed_files_suppressed_for_untitled_and_chat_only(temp_workspace, tmp_path, monkeypatch):
     """AC-1 Regression: When in untitled_editor or chat_only mode,
 
     extract_changed_files must return empty list and never scan the workspace repository for false ADDED files.
     """
+    # The live latest.json must not decide the result.
+    monkeypatch.setattr(orchestrator, "STATE_DIR", tmp_path)
     # Create git repo in temp_workspace with an untracked file
     import subprocess
     subprocess.run(["git", "init"], cwd=str(temp_workspace), capture_output=True)

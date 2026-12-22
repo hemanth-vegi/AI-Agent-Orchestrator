@@ -11,12 +11,19 @@ import orchestrator
 
 @pytest.mark.parametrize("response", [
     "ORCHESTRATOR_STATUS: COMPLETE",
-    "Done.\nORCHESTRATOR_STATUS: COMPLETE\nORCHESTRATOR_STATUS: HANDOFF",
-    "Done.\nORCHESTRATOR_STATUS: COMPLETE extra",
 ])
 def test_ambiguous_or_empty_completion_is_needs_user(response):
     outcome, _ = orchestrator.classify_agent_response(response, "end_turn")
     assert outcome == "needs_user"
+
+
+@pytest.mark.parametrize(("response", "expected"), [
+    ("Done.\nORCHESTRATOR_STATUS: COMPLETE\nORCHESTRATOR_STATUS: HANDOFF", "handoff"),
+    ("Done.\nORCHESTRATOR_STATUS: COMPLETE extra", "complete"),
+])
+def test_last_status_marker_wins_and_trailing_words_are_ignored(response, expected):
+    outcome, _ = orchestrator.classify_agent_response(response, "end_turn")
+    assert outcome == expected
 
 
 def test_substantive_single_completion_line_is_classified_as_complete():

@@ -234,3 +234,35 @@ test("Webview UI: SHOW_DIFF_REVIEW renders summary, openStagedDiff, ACCEPT_ALL, 
   assert.equal(panel.classList.contains("hidden"), true);
   assert.equal(listEl.children.length, 0);
 });
+
+test("single files can be accepted, discarded, and undone without losing later edits", () => {
+  const dir = makeTempDir();
+  try {
+    const mgr = new PendingChangesManager();
+    const edited = path.join(dir, "edited.bin");
+    const created = path.join(dir, "created.py");
+    const original = Buffer.from([0xff, 0xfe, 0x41, 0x0d, 0x0a]);
+    fs.writeFileSync(edited, original);
+    mgr.stageFile(edited, "new\n");
+    mgr.stageFile(created, "a = 1\n");
+
+    assert.equal(mgr.commitFile(edited), true);
+    assert.equal(fs.readFileSync(edited, "utf8"), "new\n");
+    assert.equal(fs.existsSync(created), false);
+    assert.equal(mgr.getSummary().modifiedCount, 1);
+
+    const plan = mgr.planUndo(edited);
+    assert.ok(plan.ok && plan.restore?.equals(original), "the exact original bytes come back");
+
+    fs.writeFileSync(edited, "changed by the user\n");
+    assert.equal(mgr.canUndo(edited), false);
+
+    assert.equal(mgr.discardFile(created), true);
+    assert.equal(mgr.discardFile(created), false);
+    assert.equal(mgr.hasStagedChanges(), false);
+    assert.equal(mgr.canUndo(created), false);
+    mgr.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

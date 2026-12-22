@@ -22,10 +22,16 @@ interface StagedFileEntry {
   filePath: string;
   content: string;
   originalContent: string | null;
+  /** Exact bytes before the change; undefined when the file existed but could not be read. */
+  originalBytes: Buffer | null | undefined;
   existedAtStageTime: boolean;
   additions: number;
   deletions: number;
 }
+
+export type UndoPlan =
+  | { ok: true; filePath: string; restore: Buffer | null }
+  | { ok: false; message: string };
 
 /**
  * Computes a lightweight line-level additions/deletions estimate between
@@ -105,6 +111,7 @@ export function computeLineDiffStats(
  */
 export class PendingChangesManager {
   private readonly stagedChanges: Map<string, StagedFileEntry> = new Map();
+  private readonly acceptedChanges: Map<string, StagedFileEntry> = new Map();
   private readonly preEditSnapshots: Map<string, { content: string | null; existed: boolean }> = new Map();
   private readonly listeners: Set<(changedPath?: string) => void> = new Set();
 
@@ -225,22 +232,27 @@ export class PendingChangesManager {
     const existing = this.stagedChanges.get(key);
 
     let originalContent: string | null;
+    let originalBytes: Buffer | null | undefined;
     let existedAtStageTime: boolean;
 
     if (existing) {
+      originalBytes = existing.originalBytes;
       originalContent = existing.originalContent;
       existedAtStageTime = existing.existedAtStageTime;
     } else {
       try {
         if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
-          originalContent = fs.readFileSync(resolved, "utf8");
+          originalBytes = fs.readFileSync(resolved);
+          originalContent = originalBytes.toString("utf8");
           existedAtStageTime = true;
         } else {
           originalContent = null;
+          originalBytes = null;
           existedAtStageTime = false;
         }
       } catch {
         originalContent = null;
+        originalBytes = undefined;
         existedAtStageTime = false;
       }
     }
@@ -256,6 +268,7 @@ export class PendingChangesManager {
       filePath: resolved,
       content,
       originalContent,
+      originalBytes,
       existedAtStageTime,
       additions,
       deletions,
@@ -368,17 +381,68 @@ export class PendingChangesManager {
    */
   public commitAll(): { committedCount: number; files: string[] } {
     const committed: string[] = [];
-    for (const entry of this.stagedChanges.values()) {
-      const parentDir = path.dirname(entry.filePath);
-      if (parentDir && !fs.existsSync(parentDir)) {
-        fs.mkdirSync(parentDir, { recursive: true });
-      }
-      fs.writeFileSync(entry.filePath, entry.content, "utf8");
+    for (const [key, entry] of this.stagedChanges) {
+      this.writeEntry(key, entry);
       committed.push(entry.filePath);
     }
     this.stagedChanges.clear();
     this.notifyChange();
     return { committedCount: committed.length, files: committed };
+  }
+
+  private writeEntry(key: string, entry: StagedFileEntry): void {
+    fs.mkdirSync(path.dirname(entry.filePath), { recursive: true });
+    fs.writeFileSync(entry.filePath, entry.content, "utf8");
+    this.acceptedChanges.set(key, entry);
+  }
+
+  /** Writes one staged file to disk. Returns false when the path is not staged. */
+  public commitFile(filePath: string): boolean {
+    const key = this.normalizeKey(filePath);
+    const entry = this.stagedChanges.get(key);
+    if (!entry) return false;
+    this.writeEntry(key, entry);
+    this.stagedChanges.delete(key);
+    this.notifyChange(entry.filePath);
+    return true;
+  }
+
+  /** Drops one staged file without touching disk. Returns false when the path is not staged. */
+  public discardFile(filePath: string): boolean {
+    const key = this.normalizeKey(filePath);
+    const entry = this.stagedChanges.get(key);
+    if (!entry) return false;
+    this.stagedChanges.delete(key);
+    this.notifyChange(entry.filePath);
+    return true;
+  }
+
+  /**
+   * Says how to restore an accepted file. Refuses when the file changed after it was accepted,
+   * because restoring would then destroy work the agent did not do.
+   */
+  public planUndo(filePath: string): UndoPlan {
+    const entry = this.acceptedChanges.get(this.normalizeKey(filePath));
+    if (!entry || entry.originalBytes === undefined) {
+      return { ok: false, message: "No earlier version of this file is available." };
+    }
+    try {
+      if (fs.readFileSync(entry.filePath, "utf8") !== entry.content) {
+        return { ok: false, message: "The file changed after you accepted it, so it was left as it is." };
+      }
+    } catch {
+      return { ok: false, message: "The file is no longer on disk." };
+    }
+    return { ok: true, filePath: entry.filePath, restore: entry.originalBytes };
+  }
+
+  public canUndo(filePath: string): boolean {
+    return this.planUndo(filePath).ok;
+  }
+
+  public forgetAccepted(filePath?: string): void {
+    if (filePath === undefined) this.acceptedChanges.clear();
+    else this.acceptedChanges.delete(this.normalizeKey(filePath));
   }
 
   /**
@@ -396,6 +460,7 @@ export class PendingChangesManager {
    */
   public dispose(): void {
     this.stagedChanges.clear();
+    this.acceptedChanges.clear();
     this.preEditSnapshots.clear();
     this.listeners.clear();
   }

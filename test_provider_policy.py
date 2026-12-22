@@ -17,7 +17,7 @@ def test_exact_user_approved_cloud_pairs_are_eligible():
     assert evaluate_route({
         "name": "gemini",
         "type": "cline_cli",
-        "args": ["--provider", "gemini", "--model", "gemini-2.5-flash"],
+        "args": ["--provider", "gemini", "--model", "gemini-helium"],
     }).eligible
 
 

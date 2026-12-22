@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import * as path from "node:path";
 import * as fs from "node:fs";
+import { randomBytes } from "node:crypto";
 import { spawnSync, type ChildProcess } from "node:child_process";
 import {
   type ActiveModelEvent,
@@ -29,6 +30,15 @@ import {
   isSensitiveContextFile,
   MAX_CONTEXT_FILE_CHARS,
 } from "./contextPolicy";
+import {
+  addFailoverStep,
+  addProviderErrorStep,
+  closeSteps,
+  mergeActivityStep,
+  type TokenCount,
+  TokenMeter,
+  type TokenTotals,
+} from "./liveTurn";
 import { isProcessAlive, terminateChildProcessTree } from "./processControl";
 import { PendingChangesManager } from "./pendingChangesManager";
 import { createWebviewHtml } from "./webviewContent";
@@ -74,6 +84,21 @@ type ChatMessage = {
   error?: boolean;
   filesChanged?: ChangedFile[];
   activitySteps?: ActivityStep[];
+  turn?: TurnSummary;
+};
+
+/** What the collapsed activity card shows once a turn has ended. */
+type TurnSummary = {
+  outcome: "completed" | "failed" | "stopped";
+  durationMs: number;
+  tokens: TokenCount;
+};
+
+/** The unfinished turn, kept so a reloaded webview can pick it up where it was. */
+type LiveTurn = {
+  startedAt: number;
+  text: string;
+  preview: string;
 };
 
 type AttachedFile = {
@@ -102,6 +127,7 @@ interface ChatSession {
   createdAt: number;
   updatedAt: number;
   messages: ChatMessage[];
+  tokenUsage?: TokenTotals;
 }
 
 type WebviewMessage =
@@ -128,6 +154,9 @@ type WebviewMessage =
   | { type: "revealInExplorer"; path: string }
   | { type: "openStagedDiff"; path: string }
   | { type: "openTargetFolder" }
+  | { type: "acceptFile"; path: string }
+  | { type: "revertFile"; path: string }
+  | { type: "getModels" }
   | { type: "ACCEPT_ALL" }
   | { type: "REJECT_ALL" }
   | { type: "approvalResponse"; requestId: string; choice: number | null }
@@ -159,6 +188,7 @@ function isWebviewMessage(value: unknown): value is WebviewMessage {
     "openSettings",
     "openTargetFolder",
     "getSessions",
+    "getModels",
     "newSession",
     "exportMarkdown",
     "ACCEPT_ALL",
@@ -198,6 +228,7 @@ function isWebviewMessage(value: unknown): value is WebviewMessage {
   }
   if (msg.type === "openFile" && typeof msg.path === "string") return true;
   if (msg.type === "openDiff" && typeof msg.path === "string") return true;
+  if ((msg.type === "acceptFile" || msg.type === "revertFile") && typeof msg.path === "string") return true;
   if (msg.type === "revealInExplorer" && typeof msg.path === "string") return true;
   if (msg.type === "openStagedDiff" && typeof msg.path === "string") return true;
   if (msg.type === "switchSession" && typeof msg.sessionId === "string") return true;
@@ -266,7 +297,6 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
     this.stopRequested = false;
     this.activeTurnPermissions = undefined;
     this.activeModelInfo = undefined;
-    this.sessionTokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     this.finishPendingApproval(null);
     this.finishPendingToolPrompt(false);
     this.post({ type: "busy", value: false });
@@ -290,7 +320,8 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
   private activeWorkspaceRoot?: string;
   private activeTurnPermissions?: "manual" | "safe_auto";
   private activeModelInfo?: ActiveModelEvent;
-  private sessionTokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  private readonly tokenMeter = new TokenMeter();
+  private liveTurn?: LiveTurn;
   private readonly terminalOutput = new Map<vscode.Terminal, CapturedTerminalOutput>();
   private pendingApproval?: {
     requestId: string;
@@ -300,6 +331,8 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
   private pendingToolPrompt?: {
     id: string;
     command: string;
+    reason?: string;
+    outsideWorkspace: boolean;
     resolve: (approved: boolean) => void;
   };
 
@@ -331,27 +364,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
       }
       const message = value;
       if (message.type === "ready") {
-        const autoApprove = vscode.workspace.getConfiguration("orchestratorChat").get<boolean>("autoApprove", true);
-        const derived = this.latestDerivedState ?? deriveOrchestratorState(null, { isBusy: this.busy });
-        this.post({
-          type: "restore",
-          messages: this.messages,
-          output: this.output,
-          status: derived.footerText,
-          orchestratorState: derived,
-          busy: this.busy,
-          autoApprove,
-          activeModel: this.activeModelInfo,
-          tokenUsage: this.sessionTokenUsage,
-          approval: this.pendingApproval && {
-            requestId: this.pendingApproval.requestId,
-            request: this.pendingApproval.request,
-          },
-          toolPrompt: this.pendingToolPrompt && {
-            id: this.pendingToolPrompt.id,
-            command: this.pendingToolPrompt.command,
-          },
-        });
+        this.postRestore();
         this.postWorkspaceInfo();
         this.postAvailableModels();
         this.updateActiveEditor();
@@ -388,6 +401,12 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
         }
       } else if (message.type === "openStagedDiff") {
         void this.handleOpenStagedDiff(message.path);
+      } else if (message.type === "acceptFile") {
+        void this.handleAcceptFile(message.path);
+      } else if (message.type === "revertFile") {
+        void this.handleRevertFile(message.path);
+      } else if (message.type === "getModels") {
+        this.postAvailableModels();
       } else if (message.type === "ACCEPT_ALL") {
         void this.handleAcceptAllStagedChanges();
       } else if (message.type === "REJECT_ALL") {
@@ -514,6 +533,41 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
     this.post({ type: "activeEditor", editor: this.activeEditorInfo });
   }
 
+  /** Sends the whole visible state, including an unfinished turn. */
+  private postRestore(): void {
+    const derived = this.latestDerivedState ?? deriveOrchestratorState(null, { isBusy: this.busy });
+    this.currentStatus = derived.footerText;
+    this.post({
+      type: "restore",
+      messages: this.messages.map((message) => ({
+        ...message,
+        filesChanged: message.filesChanged?.map((file) => this.withCurrentReview(file)),
+      })),
+      output: redactSecrets(this.output),
+      status: derived.footerText,
+      orchestratorState: derived,
+      busy: this.busy,
+      autoApprove: vscode.workspace.getConfiguration("orchestratorChat").get<boolean>("autoApprove", true),
+      activeModel: this.activeModelInfo,
+      tokenUsage: this.tokenMeter.snapshot(),
+      live: this.liveTurn && { ...this.liveTurn, steps: this.currentActivitySteps },
+      approval: this.pendingApproval && {
+        requestId: this.pendingApproval.requestId,
+        request: this.pendingApproval.request,
+      },
+      toolPrompt: this.pendingToolPrompt && {
+        id: this.pendingToolPrompt.id,
+        command: redactSecrets(this.pendingToolPrompt.command),
+        reason: this.pendingToolPrompt.reason,
+        outsideWorkspace: this.pendingToolPrompt.outsideWorkspace,
+      },
+    });
+  }
+
+  private postTokenUsage(): void {
+    this.post({ type: "tokenUsage", totals: this.tokenMeter.snapshot() });
+  }
+
   private getSessions(): ChatSession[] {
     return this.context?.workspaceState.get<ChatSession[]>("orchestratorChat.sessions", []) || [];
   }
@@ -544,6 +598,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
       if (existing) {
         existing.updatedAt = Date.now();
         existing.messages = [...this.messages];
+        existing.tokenUsage = this.tokenMeter.snapshot();
         await this.saveSessions(sessions);
         this.postSessionsList();
         return existing.id;
@@ -557,6 +612,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
       createdAt: Date.now(),
       updatedAt: Date.now(),
       messages: [...this.messages],
+      tokenUsage: this.tokenMeter.snapshot(),
     };
     sessions.unshift(newSession);
     if (sessions.length > 50) sessions = sessions.slice(0, 50);
@@ -577,16 +633,9 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
       this.output = "";
       this.lastChangedFiles = [];
       this.currentActivitySteps = [];
-      const derived = this.latestDerivedState ?? deriveOrchestratorState(null, { isBusy: false });
-      this.currentStatus = derived.footerText;
-      this.post({
-        type: "restore",
-        messages: this.messages,
-        output: "",
-        status: derived.footerText,
-        orchestratorState: derived,
-        busy: false,
-      });
+      this.activeModelInfo = undefined;
+      this.tokenMeter.load(target.tokenUsage);
+      this.postRestore();
       this.postSessionsList();
     }
   }
@@ -609,19 +658,8 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
     this.lastChangedFiles = [];
     this.currentActivitySteps = [];
     this.activeModelInfo = undefined;
-    this.sessionTokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-    const derived = this.latestDerivedState ?? deriveOrchestratorState(null, { isBusy: false });
-    this.currentStatus = derived.footerText;
-    this.post({
-      type: "restore",
-      messages: [],
-      output: "",
-      status: derived.footerText,
-      orchestratorState: derived,
-      busy: false,
-      activeModel: undefined,
-      tokenUsage: this.sessionTokenUsage,
-    });
+    this.tokenMeter.load();
+    this.postRestore();
     this.postSessionsList();
   }
 
@@ -651,13 +689,10 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
   }
 
   private async deleteSession(sessionId: string): Promise<void> {
-    const confirm = await vscode.window.showWarningMessage(
-      "Are you sure you want to delete this chat session?",
-      { modal: true },
-      "Delete",
-    );
-    if (confirm !== "Delete") return;
-
+    if (this.busy && this.activeSessionId === sessionId) {
+      this.setStatus("Stop the current run before deleting its chat.");
+      return;
+    }
     let sessions = this.getSessions();
     sessions = sessions.filter((s) => s.id !== sessionId);
     await this.saveSessions(sessions);
@@ -712,12 +747,9 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
   private async handleApplyToFile(code: string, language?: string): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     if (!editor) {
-      const choice = await vscode.window.showWarningMessage(
-        "No text editor is active. Choose where to put the agent code.",
-        { modal: true },
-        "Open as Unsaved Document",
-        "Save as New File…",
-      );
+      const choice = await vscode.window.showQuickPick(["Open as Unsaved Document", "Save as New File…"], {
+        placeHolder: "No text editor is active. Choose where to put the agent code.",
+      });
       if (choice === "Open as Unsaved Document") {
         const doc = await vscode.workspace.openTextDocument({ content: code, language: language || "plaintext" });
         await vscode.window.showTextDocument(doc);
@@ -739,11 +771,9 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
       openAction,
       saveAction,
     ];
-    const choice = await vscode.window.showWarningMessage(
-      `Apply agent code to ${path.basename(doc.fileName) || "the active document"}? Choose the text to replace.`,
-      { modal: true },
-      ...actions,
-    );
+    const choice = await vscode.window.showQuickPick(actions, {
+      placeHolder: `Apply agent code to ${path.basename(doc.fileName) || "the active document"}. Choose the text to replace.`,
+    });
 
     if (choice === openAction) {
       const newDoc = await vscode.workspace.openTextDocument({
@@ -812,12 +842,12 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
   }
 
   private async handleRunInTerminal(command: string): Promise<void> {
-    const choice = await vscode.window.showWarningMessage(
-      `Execute command in terminal?\n\n${command}`,
-      { modal: true },
-      "Run in Terminal",
-    );
-    if (choice !== "Run in Terminal") return;
+    const runAction = "Run in Terminal";
+    const choice = await vscode.window.showQuickPick([
+      { label: runAction, detail: command },
+      { label: "Cancel" },
+    ], { placeHolder: "Run this command in the terminal?" });
+    if (choice?.label !== runAction) return;
     const terminal = vscode.window.activeTerminal || vscode.window.createTerminal("Orchestrator");
     terminal.show();
     const shellIntegration = await this.waitForTerminalShellIntegration(terminal, 3000);
@@ -833,7 +863,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
     terminal.sendText(command);
     this.post({
       type: "status",
-      status: "Command sent to the terminal. VS Code shell integration is unavailable, so its output cannot be attached with @terminal.",
+      text: "Command sent to the terminal. VS Code shell integration is unavailable, so its output cannot be attached with @terminal.",
     });
   }
 
@@ -1217,7 +1247,10 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
       const disp = formatDisplayFilePath(file.path, workspaceRoot);
       const rawStatus = String(file.status || "").toLowerCase();
       let status = rawStatus;
-      if (rawStatus === "added" || rawStatus === "new") {
+      const staged = this.pendingChanges.getStagedContent(file.path) !== undefined;
+      if (staged && stats.inferredStatus) {
+        status = stats.inferredStatus;
+      } else if (rawStatus === "added" || rawStatus === "new") {
         status = "created";
       } else if (rawStatus === "verified" && stats.inferredStatus) {
         status = stats.inferredStatus;
@@ -1231,8 +1264,95 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
         deletions: typeof file.deletions === "number" ? file.deletions : stats.deletions,
         outsideWorkspace: disp.outsideWorkspace,
         displayPath: disp.displayPath,
+        ...(staged ? { review: "pending" as const } : file.review ? { review: file.review, undoable: file.undoable } : {}),
       };
     });
+  }
+
+  /** Drops review actions that can no longer be carried out, such as after a window reload. */
+  private withCurrentReview(file: ChangedFile): ChangedFile {
+    if (file.review === "pending" && this.pendingChanges.getStagedContent(file.path) === undefined) {
+      return { ...file, review: undefined, undoable: undefined };
+    }
+    return file.undoable ? { ...file, undoable: this.pendingChanges.canUndo(file.path) } : file;
+  }
+
+  /** Records the user's decision on every card that shows the file and tells the webview. */
+  private setFileReview(filePath: string, review: ChangedFile["review"], undoable = false): void {
+    const same = (file: ChangedFile) => sameEditorPath(file.path, filePath)
+      && (file.review === "pending" || file.undoable === true);
+    const update = (files: ChangedFile[]) => files.map((file) => (same(file) ? { ...file, review, undoable } : file));
+    this.lastChangedFiles = update(this.lastChangedFiles);
+    for (const message of this.messages) {
+      if (message.filesChanged) message.filesChanged = update(message.filesChanged);
+    }
+    this.post({ type: "fileReview", path: filePath, review, undoable });
+  }
+
+  private postDiffReview(): void {
+    this.post(this.pendingChanges.hasStagedChanges()
+      ? { type: "SHOW_DIFF_REVIEW", summary: this.pendingChanges.getSummary() }
+      : { type: "HIDE_DIFF_REVIEW" });
+  }
+
+  private async saveActiveSession(): Promise<void> {
+    const sessions = this.getSessions();
+    const active = sessions.find((session) => session.id === this.activeSessionId);
+    if (!active) return;
+    active.messages = [...this.messages];
+    active.tokenUsage = this.tokenMeter.snapshot();
+    await this.saveSessions(sessions);
+  }
+
+  private hasUnsavedEdits(filePath: string): boolean {
+    return vscode.workspace.textDocuments.some((doc) =>
+      doc.isDirty && doc.uri.scheme === "file" && sameEditorPath(doc.fileName, filePath));
+  }
+
+  private async handleAcceptFile(filePath: string): Promise<void> {
+    if (this.busy) return;
+    try {
+      if (!this.pendingChanges.commitFile(filePath)) return;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      void vscode.window.showErrorMessage(`Could not write ${path.basename(filePath)}: ${detail}`);
+      return;
+    }
+    this.setFileReview(filePath, "accepted", this.pendingChanges.canUndo(filePath));
+    this.postDiffReview();
+    this.setStatus(`Accepted ${path.basename(filePath)}.`);
+    await this.saveActiveSession();
+  }
+
+  /** Drops a staged file, or restores the earlier content of one that was already accepted. */
+  private async handleRevertFile(filePath: string): Promise<void> {
+    if (this.busy) return;
+    const name = path.basename(filePath);
+    if (!this.pendingChanges.discardFile(filePath)) {
+      const plan = this.pendingChanges.planUndo(filePath);
+      if (!plan.ok || this.hasUnsavedEdits(filePath)) {
+        const reason = plan.ok ? "It has unsaved edits in the editor. Save or undo them first." : plan.message;
+        void vscode.window.showInformationMessage(`${name} was not reverted. ${reason}`);
+        return;
+      }
+      const uri = vscode.Uri.file(plan.filePath);
+      try {
+        if (plan.restore === null) {
+          await vscode.workspace.fs.delete(uri, { useTrash: true });
+        } else {
+          await vscode.workspace.fs.writeFile(uri, plan.restore);
+        }
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        void vscode.window.showErrorMessage(`Could not revert ${name}: ${detail}`);
+        return;
+      }
+      this.pendingChanges.forgetAccepted(filePath);
+    }
+    this.setFileReview(filePath, "reverted");
+    this.postDiffReview();
+    this.setStatus(`Reverted ${name}.`);
+    await this.saveActiveSession();
   }
 
   private async handleRevealInExplorer(filePath: string): Promise<void> {
@@ -1429,6 +1549,10 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
     this.lastChangedFiles = [];
     this.currentActivitySteps = [];
     this.pendingChanges.clearSnapshots();
+    this.pendingChanges.forgetAccepted();
+    this.tokenMeter.startTurn();
+    const live: LiveTurn = { startedAt: Date.now(), text: "", preview: "" };
+    this.liveTurn = live;
     this.messages.push({ role: "user", text });
     this.post({ type: "append", message: this.messages[this.messages.length - 1] });
     this.post({ type: "clearOutput" });
@@ -1436,8 +1560,8 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
     this.post({ type: "busy", value: true });
     this.onRunStateChange?.();
 
-    let streamedAssistantText = "";
-    this.post({ type: "streamStart" });
+    this.post({ type: "streamStart", startedAt: live.startedAt });
+    this.postTokenUsage();
 
     try {
       const config = vscode.workspace.getConfiguration("orchestratorChat");
@@ -1504,6 +1628,8 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
         wasCancelled: () => this.stopRequested,
         processRef: (proc) => {
           this.activeProcess = proc;
+          // Stop may have been pressed while the run was still being prepared.
+          if (this.stopRequested) this.stopCurrentRun();
         },
         onBackendInfo: (info) => {
           this.post({ type: "backendInfo", info });
@@ -1513,67 +1639,72 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
           this.post({ type: "activeModel", info });
         },
         onTokenUsage: (usage) => {
-          this.sessionTokenUsage.promptTokens += usage.promptTokens;
-          this.sessionTokenUsage.completionTokens += usage.completionTokens;
-          this.sessionTokenUsage.totalTokens += usage.totalTokens;
-          this.post({
-            type: "tokenUsage",
-            usage,
-            totals: { ...this.sessionTokenUsage },
-          });
+          this.tokenMeter.record(usage);
+          if (usage.phase === "preflight" && live.preview) {
+            // A new request starts, so the raw text of the previous one is out of date.
+            live.preview = "";
+            this.post({ type: "streamPreviewReset" });
+          }
+          const active = this.activeModelInfo;
+          if (usage.provider && usage.model && (active?.provider !== usage.provider || active?.model !== usage.model)) {
+            this.activeModelInfo = {
+              agent: usage.agent,
+              label: "",
+              provider: usage.provider,
+              model: usage.model,
+            };
+            this.post({ type: "activeModel", info: this.activeModelInfo });
+          }
+          this.postTokenUsage();
         },
         onFailover: (event) => {
+          this.updateSteps(addFailoverStep(this.currentActivitySteps, event));
           this.post({ type: "failoverEvent", event });
           this.appendOutput(
-            `⚡ Failover: ${event.fromProvider}/${event.fromModel} → ${event.toProvider}/${event.toModel}`
+            `Failover: ${event.fromProvider}/${event.fromModel} → ${event.toProvider}/${event.toModel}`
             + `${event.statusCode ? ` (HTTP ${event.statusCode})` : ""}`
-            + `${event.reason ? ` — ${event.reason}` : ""}\n`,
+            + `${event.reason ? `: ${event.reason}` : ""}\n`,
           );
         },
         onProviderError: (error) => {
+          this.updateSteps(addProviderErrorStep(this.currentActivitySteps, error));
           this.post({ type: "providerError", error });
-          this.appendOutput(`⚠ Provider error (${error.provider}/${error.model}): ${error.reason}\n`);
+          this.appendOutput(`Provider error (${error.provider}/${error.model}): ${error.reason}\n`);
         },
         onActivityStep: (step) => {
           if (step.path && (step.kind === "create" || step.kind === "edit" || step.kind === "delete")) {
             this.pendingChanges.captureSnapshot(step.path);
           }
-          const existingIdx = step.kind === "thinking"
-            ? this.currentActivitySteps.findIndex((s) => s.kind === "thinking" && s.status === "running")
-            : -1;
-          if (existingIdx >= 0 && step.status === "running") {
-            this.currentActivitySteps[existingIdx] = { ...step, id: this.currentActivitySteps[existingIdx].id };
-          } else {
-            this.currentActivitySteps.push(step);
-            if (this.currentActivitySteps.length > 80) {
-              this.currentActivitySteps = this.currentActivitySteps.slice(-80);
-            }
-          }
-          this.post({ type: "activityStep", step, steps: this.currentActivitySteps });
+          this.updateSteps(mergeActivityStep(this.currentActivitySteps, step));
         },
         onStageFile: (filePath, content) => {
           this.pendingChanges.captureSnapshot(filePath);
           this.pendingChanges.stageFile(filePath, content);
         },
         onFilesChanged: (files) => {
-          this.lastChangedFiles = this.enrichChangedFiles(files, targetProject);
+          this.lastChangedFiles = this.enrichChangedFiles(files, targetProject)
+            .filter((file) => this.changedDuringTurn(file.path, targetProject, live.startedAt));
           this.post({ type: "filesChanged", files: this.lastChangedFiles });
-          void vscode.commands.executeCommand("workbench.files.action.refreshFilesExplorer");
         },
         onTextChunk: (chunk) => {
-          streamedAssistantText += chunk;
+          live.text += chunk;
+          live.preview = "";
           this.post({ type: "streamChunk", text: chunk });
+        },
+        onTextDelta: (delta) => {
+          live.preview += delta;
+          this.post({ type: "streamPreview", text: delta });
         },
         onTargetDestination: (summary) => {
           if (summary) {
-            this.appendOutput(`📍 ${summary}\n`);
+            this.appendOutput(`${summary}\n`);
             const pathMatch = summary.match(/([A-Za-z]:\\[^\r\n"'`<>|*?\]]+)/);
             if (pathMatch) {
               const candidate = pathMatch[1].trim().replace(/[.,;:)\]]+$/, "");
               const root = fs.existsSync(candidate) && fs.statSync(candidate).isFile()
                 ? path.dirname(candidate)
                 : candidate;
-              this.postWorkspaceInfo(root, "dynamic_target");
+              if (!sameEditorPath(root, targetProject)) this.postWorkspaceInfo(root, "dynamic_target");
             }
           }
         },
@@ -1584,7 +1715,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
         },
         onTargetVerified: (summary) => {
           if (summary) {
-            this.appendOutput(`✅ ${summary}\n`);
+            this.appendOutput(`${summary}\n`);
           }
         },
         onToolPrompt: (prompt) => this.requestToolPrompt(prompt.id, prompt.command),
@@ -1592,14 +1723,18 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
           if (isAutoApprove) {
             return "send";
           }
-          const choice = await vscode.window.showWarningMessage(
-            `The task is handing off to ${request.agent} (${request.provider} / ${request.model}). Send the full buffer of ${request.file}, including its unsaved edits, to this agent too? Recognized secrets are redacted.`,
-            "Send Buffer Once",
-            "Continue Without Buffer",
-            "Stop Task",
-          );
-          if (choice === "Send Buffer Once") return "send";
-          if (choice === "Continue Without Buffer") return "omit";
+          const choice = await this.requestApproval({
+            kind: "tool",
+            title: "Share the open file with the next agent?",
+            detail: `The task is moving to ${request.agent} (${request.provider} / ${request.model}). Send it the full text of ${request.file}, including unsaved edits? Recognized secrets are redacted.`,
+            choices: [
+              { index: 1, label: "Send once", kind: "allow_once" },
+              { index: 2, label: "Continue without it", kind: "omit" },
+              { index: 3, label: "Stop task", kind: "reject_once" },
+            ],
+          });
+          if (choice === 1) return "send";
+          if (choice === 2) return "omit";
           return "stop";
         },
         onOutput: (chunk) => this.appendOutput(chunk),
@@ -1607,43 +1742,19 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
         onApproval: (request) => this.requestApproval(request),
       }));
 
-      // Mark any lingering "running" activity steps complete
-      this.currentActivitySteps = this.currentActivitySteps.map((s) =>
-        s.status === "running" ? { ...s, status: "done" } : s,
-      );
-
       const stoppedByUser = this.stopRequested;
       const failed = !stoppedByUser
         && (result.exitCode !== 0 || !["completed", "cancelled_before_start"].includes(result.status));
       const rawFinalText = stoppedByUser
         ? "Run stopped by user. Review any changes made before cancellation."
-        : (streamedAssistantText.trim() || result.summary || "No response generated.").trim();
+        : (live.text.trim() || result.summary || "No response generated.").trim();
       const finalText = cleanAssistantDisplayText(rawFinalText);
-      const assistantMsg: ChatMessage = {
-        role: "assistant",
-        text: finalText,
-        error: failed,
-        filesChanged: this.lastChangedFiles.length > 0 ? [...this.lastChangedFiles] : undefined,
-        activitySteps: this.currentActivitySteps.length > 0 ? [...this.currentActivitySteps] : undefined,
-      };
-      this.messages.push(assistantMsg);
-      this.post({
-        type: "streamEnd",
-        text: finalText,
-        error: failed,
-        filesChanged: assistantMsg.filesChanged,
-        activitySteps: assistantMsg.activitySteps,
-      });
+      this.addUnreportedStagedFiles(targetProject);
+      this.finishTurn(live, finalText, stoppedByUser ? "stopped" : failed ? "failed" : "completed");
 
-      void vscode.commands.executeCommand("workbench.files.action.refreshFilesExplorer");
       await this.ensureActiveSession(text);
 
-      if (this.pendingChanges.hasStagedChanges()) {
-        this.post({
-          type: "SHOW_DIFF_REVIEW",
-          summary: this.pendingChanges.getSummary(),
-        });
-      }
+      this.postDiffReview();
 
       this.setStatus(stoppedByUser
         ? "Stopped by user."
@@ -1654,21 +1765,12 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
             : `Finished: ${result.status}`);
     } catch (error) {
       const detail = redactSecrets(error instanceof Error ? error.message : String(error));
-      this.currentActivitySteps = this.currentActivitySteps.map((s) =>
-        s.status === "running" ? { ...s, status: "error" } : s,
-      );
-      const messageObj: ChatMessage = {
-        role: "assistant",
-        text: detail,
-        error: true,
-        activitySteps: this.currentActivitySteps.length > 0 ? [...this.currentActivitySteps] : undefined,
-      };
-      this.messages.push(messageObj);
-      this.post({ type: "streamEnd", text: detail, error: true, activitySteps: messageObj.activitySteps });
+      this.finishTurn(live, detail, "failed");
       this.setStatus("Orchestrator process failed.");
       await this.ensureActiveSession(text);
     } finally {
       this.busy = false;
+      this.liveTurn = undefined;
       this.activeProcess = undefined;
       this.stopRequested = false;
       this.activeTurnPermissions = undefined;
@@ -1677,6 +1779,60 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
       this.post({ type: "busy", value: false });
       this.onRunStateChange?.();
     }
+  }
+
+  private updateSteps(steps: ActivityStep[]): void {
+    this.currentActivitySteps = steps;
+    this.post({ type: "activityStep", steps });
+  }
+
+  /** The backend may list everything git calls uncommitted, including changes made before this turn. */
+  private changedDuringTurn(filePath: string, workspaceRoot: string, startedAt: number): boolean {
+    const fullPath = path.resolve(workspaceRoot, filePath);
+    if (this.pendingChanges.getStagedContent(fullPath) !== undefined) return true;
+    try {
+      const stat = fs.statSync(fullPath);
+      return stat.isDirectory() || Math.max(stat.mtimeMs, stat.ctimeMs) >= startedAt;
+    } catch {
+      // Deleting a file updates its folder.
+      try {
+        return fs.statSync(path.dirname(fullPath)).mtimeMs >= startedAt;
+      } catch {
+        return true;
+      }
+    }
+  }
+
+  /** A run that stops early never reports its files, but the staged ones still need a decision. */
+  private addUnreportedStagedFiles(workspaceRoot: string): void {
+    const staged = this.pendingChanges.getSummary().details
+      .filter((item) => !this.lastChangedFiles.some((file) => sameEditorPath(file.path, item.filePath)))
+      .filter((item) => this.pendingChanges.hasSnapshot(item.filePath))
+      .map((item) => ({ path: item.filePath, status: item.status }));
+    if (staged.length > 0) {
+      this.lastChangedFiles = this.enrichChangedFiles([...this.lastChangedFiles, ...staged], workspaceRoot);
+    }
+  }
+
+  private finishTurn(live: LiveTurn, text: string, outcome: TurnSummary["outcome"]): void {
+    this.tokenMeter.settle();
+    this.liveTurn = undefined;
+    this.currentActivitySteps = closeSteps(this.currentActivitySteps, outcome === "completed" ? "done" : "error");
+    const message: ChatMessage = {
+      role: "assistant",
+      text,
+      error: outcome === "failed",
+      filesChanged: this.lastChangedFiles.length > 0 ? [...this.lastChangedFiles] : undefined,
+      activitySteps: this.currentActivitySteps.length > 0 ? [...this.currentActivitySteps] : undefined,
+      turn: {
+        outcome,
+        durationMs: Date.now() - live.startedAt,
+        tokens: this.tokenMeter.snapshot().turn,
+      },
+    };
+    this.messages.push(message);
+    this.postTokenUsage();
+    this.post({ ...message, type: "streamEnd" });
   }
 
   private async requestToolPrompt(id: string, command: string): Promise<boolean> {
@@ -1691,7 +1847,13 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
       this.finishPendingToolPrompt(false);
     }
     return new Promise<boolean>((resolve) => {
-      this.pendingToolPrompt = { id, command, resolve };
+      this.pendingToolPrompt = {
+        id,
+        command,
+        reason: risk.reason,
+        outsideWorkspace: Boolean(risk.outsideWorkspace),
+        resolve,
+      };
       this.post({
         type: "toolPrompt",
         id,
@@ -1804,7 +1966,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
   private async handleAcceptAllStagedChanges(): Promise<void> {
     try {
       const result = this.pendingChanges.commitAll();
-      await vscode.commands.executeCommand("workbench.files.action.refreshFilesExplorer");
+      for (const file of result.files) this.setFileReview(file, "accepted", this.pendingChanges.canUndo(file));
       this.refreshChangedFileStatuses();
       this.setStatus(`Accepted ${result.committedCount} staged file(s).`);
       this.post({
@@ -1812,6 +1974,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
         action: "accepted",
         count: result.committedCount,
       });
+      await this.saveActiveSession();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       void vscode.window.showErrorMessage(`Failed to commit staged changes: ${msg}`);
@@ -1820,7 +1983,10 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
   }
 
   private handleRejectAllStagedChanges(): void {
+    const { files } = this.pendingChanges.getSummary();
     const result = this.pendingChanges.discardAll();
+    for (const file of files) this.setFileReview(file, "reverted");
+    void this.saveActiveSession();
     this.setStatus(`Rejected ${result.discardedCount} staged file(s).`);
     this.post({
       type: "HIDE_DIFF_REVIEW",
@@ -1846,12 +2012,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
 }
 
 function getNonce(): string {
-  let value = "";
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  for (let index = 0; index < 32; index += 1) {
-    value += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
-  }
-  return value;
+  return randomBytes(24).toString("base64url");
 }
 
 function sameEditorPath(left: string, right: string): boolean {

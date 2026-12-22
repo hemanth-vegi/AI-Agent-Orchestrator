@@ -637,6 +637,7 @@ def _resolve_target_context_impl(
     effective_target_file: Optional[Path] = None
     resolution_source: str
     chat_mode = cli_chat_mode or payload.get("chatMode", "agent")
+    ask_requested = "ask" in (cli_chat_mode, payload.get("chatMode"))
     requires_file_creation = True
 
     # CASE 1A: Explicit File Destination Path provided (e.g. C:\Users\...\Desktop\example.py)
@@ -733,6 +734,11 @@ def _resolve_target_context_impl(
         effective_working_dir = configured_default
         effective_target_file = None
         requires_file_creation = True
+
+    # An explicit Ask request stays read-only even when the prompt names a file or path.
+    if ask_requested:
+        chat_mode = "ask"
+        requires_file_creation = False
 
     # Strict Final Defense: ensure effective_working_dir and effective_target_file are NEVER blacklisted
     if is_blacklisted_directory(effective_working_dir):

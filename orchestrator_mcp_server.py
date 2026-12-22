@@ -190,7 +190,7 @@ def run_orchestrator_task(
             task=task.strip(),
             cfg=cfg,
             payload={
-                "projectDir": project_dir,
+                **({"projectDir": project_dir} if project_dir else {}),
                 "activeFile": active_file,
                 "explicitDestination": explicit_destination,
                 "chatMode": chat_mode,
@@ -504,8 +504,15 @@ def cancel_orchestrator_run() -> Dict[str, Any]:
     with _execution_lock:
         active_id = _active_run_id
         if _active_process is not None and _active_process.poll() is None:
-            _active_process.terminate()
             try:
+                if os.name == "nt":
+                    # terminate() alone would leave the agent processes the orchestrator started.
+                    subprocess.run(
+                        ["taskkill", "/PID", str(_active_process.pid), "/T", "/F"],
+                        capture_output=True, stdin=subprocess.DEVNULL, check=False, timeout=5,
+                    )
+                else:
+                    _active_process.terminate()
                 _active_process.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 _active_process.kill()
@@ -750,6 +757,7 @@ def send_response(response: Dict[str, Any]) -> None:
 def run_mcp_server() -> None:
     log_debug("AI Agent Orchestrator MCP stdio server started.")
     while True:
+        req_id = None
         try:
             line = sys.stdin.readline()
             if not line:
@@ -817,6 +825,12 @@ def run_mcp_server() -> None:
                     })
         except Exception as exc:
             log_debug(f"Unhandled error in MCP loop: {exc}")
+            if req_id is not None:
+                send_response({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": sanitize_text(str(exc))},
+                })
 
 
 if __name__ == "__main__":

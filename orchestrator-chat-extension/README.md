@@ -35,16 +35,13 @@ CLI using an argument array, without a shell and without `--confirm`. It waits
 for the CLI's actual `APPLY` prompt and asks you to confirm the target
 workspace before starting.
 
-The active editor pill includes the current selection by default. Before every
-send with editor context enabled, Orchestrator Chat asks whether to include the
-full active buffer (including unsaved edits), keep only the selected text, or
-send without editor context. Full-buffer and selected text are bounded and
-redacted before they reach the backend. Credential and private-key paths are
-excluded. Canceling the dialog cancels that send. If the task fails over to a
-different agent after the full buffer was sent, the extension asks again for
-that specific agent: send the buffer once, continue without it, or stop the
-task. The decision names the agent but does not display or duplicate the
-buffer in the approval prompt.
+The active file is not sent unless you turn on the **+ Active file** chip above
+the message box. While it is on, each message includes the full buffer, with
+unsaved edits. The text is bounded and redacted before it reaches the backend.
+Credential and private-key paths are excluded. If the task fails over to a
+different agent after the buffer was sent, **Auto-Approve Safe** passes it on.
+**Ask First** asks in the chat for that specific agent: send the buffer once,
+continue without it, or stop the task.
 
 Use the **+** attachment menu for workspace files, files selected from anywhere
 on the computer, read-only folder context, opening an external file, or opening
@@ -70,9 +67,16 @@ one-time approval before sending it to the integrated terminal.
 through that approved action when VS Code shell integration is available; it
 does not read unrelated terminal history.
 
-Voice dictation uses the Web Speech API only when the VS Code webview exposes
-it. Otherwise the microphone control is disabled with an explanation. The
-extension does not launch an operating-system speech process.
+While a run is active, the activity card above the answer lists each step as it
+happens, and the strip above the message box shows the model and the tokens used
+by this turn and this chat. A `~` marks a count that is still an estimate. When
+the run ends, the card collapses to one line; click it to see the steps again.
+Raw output is behind **Logs** in the footer.
+
+The **Files Changed** card opens each file or its diff. Files that were held for
+review also offer **Accept** and **Revert**. An accepted file can be reverted
+until the next message is sent, unless it was edited in the meantime. Native CLI
+agents write to disk directly, so their files offer only **Open** and **Diff**.
 
 Each tool request appears inline in the chat with the orchestrator-provided
 details and one-time choices. Choose one action or deny it; the buttons disable

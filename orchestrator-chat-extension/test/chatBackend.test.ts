@@ -21,6 +21,7 @@ import {
   runOrchestratorTask,
   validateChatMessage,
 } from "../src/chatBackend";
+import { isProcessAlive, terminateChildProcessTree } from "../src/processControl";
 import { createWebviewHtml } from "../src/webviewContent";
 
 const extensionFolder = path.resolve(__dirname, "../..");
@@ -82,6 +83,7 @@ function createSandbox(agentModes: Array<{ name: string; mode: string }>) {
     "orchestrator_runtime.py",
     "target_resolver.py",
     "agent_health.py",
+    "provider_streaming.py",
   ]) {
     copyFileSync(path.join(repositoryRoot, file), path.join(app, file));
   }
@@ -301,9 +303,9 @@ test("UI runs require an explicit task-start decision before any agent launches"
   }
 });
 
-test("chat interface exposes explicit Ask Before Edits and Auto-Approve Safe execution policies", () => {
+test("chat interface exposes explicit Ask First and Auto-Approve Safe execution policies", () => {
   const html = createWebviewHtml("vscode-webview-resource:", "test-nonce");
-  assert.match(html, /Ask Before Edits/);
+  assert.match(html, /Ask First/);
   assert.match(html, /Auto-Approve Safe/);
   assert.doesNotMatch(html, /data-perm="safe_auto"|Autopilot|Safe Read-Only Auto/);
 });
@@ -335,10 +337,11 @@ test("handoff preserves the original task and prior-agent context", async () => 
     const task = "Add a local test and preserve prior work.";
     const run = await runOrchestratorTask(runOptions(sandbox, task, async () => 1));
     assert.equal(run.status, "completed");
-    assert.match(run.output, /requested handoff; capturing state/);
+    assert.match(run.output, /requested handoff; capturing structured checkpoint/);
     const secondPrompt = readFileSync(sandbox.agents[1].capture, "utf8");
     assert.match(secondPrompt, /Add a local test and preserve prior work/);
-    assert.match(secondPrompt, /MANDATORY HANDOVER BRIEFING/);
+    assert.match(secondPrompt, /MANDATORY HANDOFF CONTEXT FROM PREVIOUS AGENT/);
+    assert.match(secondPrompt, /\[STRUCTURED HANDOFF CHECKPOINT\]/);
     assert.match(secondPrompt, /cline-test-openrouter-handoff/);
   } finally {
     rmSync(sandbox.root, { recursive: true, force: true });
@@ -478,4 +481,82 @@ test("user cancellation is persisted only to the matching run and history", asyn
   assert.equal(JSON.parse(readFileSync(statePath, "utf8")).run_id, "run-unrelated");
   assert.equal(JSON.parse(readFileSync(statePath, "utf8")).status, "running");
   rmSync(root, { recursive: true, force: true });
+});
+
+test("live step, text and token events are surfaced and do not use up the output limit", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "orchestrator-chat-telemetry-"));
+  try {
+    const script = path.join(root, "orchestrator.py");
+    writeFileSync(script, `import json
+def ev(**e): print(json.dumps(e), flush=True)
+def usage(phase, out, estimated): ev(type="token_usage", provider="groq", model="m", input_tokens=10, output_tokens=out, total_tokens=10 + out, session_total_tokens=10 + out, estimated=estimated, phase=phase)
+ev(type="agent_step", id="step-1-1", kind="think", label="Thinking", detail="groq/m", status="running", elapsed_ms=0)
+usage("preflight", 0, True)
+for _ in range(12): ev(type="text_delta", delta="x" * 100_000, provider="groq", model="m")
+usage("streaming", 5, True)
+usage("final", 7, False)
+ev(type="agent_step", id="step-1-1", kind="think", label="Thinking", detail="groq/m", status="done", elapsed_ms=12)
+print("Status: completed", flush=True)
+`, "utf8");
+    const steps: Array<{ id: string; status: string; kind: string }> = [];
+    const usages: Array<{ phase: string; estimated: boolean; totalTokens: number }> = [];
+    let preview = "";
+    const result = await runOrchestratorTask({
+      ...runOptions({ app: root, project: root }, "Say hello", async () => 0),
+      uiMode: true,
+      onActivityStep: (step) => steps.push(step),
+      onTokenUsage: (usage) => usages.push(usage),
+      onTextDelta: (delta) => { preview += delta; },
+    });
+    assert.deepEqual(
+      steps.filter((step) => step.id === "step-1-1").map((step) => `${step.kind}:${step.status}`),
+      ["thinking:running", "thinking:done"],
+    );
+    assert.deepEqual(
+      usages.map((usage) => [usage.phase, usage.totalTokens, usage.estimated]),
+      [["preflight", 10, true], ["streaming", 15, true], ["final", 17, false]],
+    );
+    assert.equal(preview.length, 1_200_000);
+    assert.equal(result.exitCode, 0);
+    assert.doesNotMatch(result.output, /text_delta|xxxx/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stopping a run ends the agent process and frees the run lock", async () => {
+  const sandbox = createSandbox([{ name: "hang-agent", mode: "approval" }]);
+  try {
+    const pidFile = path.join(sandbox.root, "agent.pid");
+    const mock = path.join(sandbox.app, "mock_acp_agent.py");
+    // The approval mode waits forever for an answer, which keeps the agent alive until it is stopped.
+    writeFileSync(mock, readFileSync(mock, "utf8").replace(/\r\n/g, "\n").replace(
+      "    mode, capture_path = sys.argv[1:3]\n",
+      `    mode, capture_path = sys.argv[1:3]\n    import os; Path(${JSON.stringify(pidFile)}).write_text(str(os.getpid()))\n`,
+    ), "utf8");
+    let child: Parameters<typeof terminateChildProcessTree>[0] | undefined;
+    let approvals = 0;
+    await runOrchestratorTask({
+      ...runOptions(sandbox, "Check the sandbox", async (request) => {
+        approvals += 1;
+        if (request.kind === "start") return 0;
+        assert.ok(child);
+        terminateChildProcessTree(child);
+        return null;
+      }),
+      processRef: (proc) => { child = proc; },
+      wasCancelled: () => approvals > 1,
+    }).catch(() => undefined);
+    assert.ok(existsSync(pidFile), "the agent process was running when Stop was pressed");
+    const agentPid = Number(readFileSync(pidFile, "utf8"));
+    const deadline = Date.now() + 5000;
+    while (isProcessAlive(agentPid) && Date.now() < deadline) await new Promise((done) => setTimeout(done, 50));
+    assert.equal(isProcessAlive(agentPid), false, "no orphaned agent process");
+    const lock = spawnSync(pythonExecutable, ["-c",
+      "import sys; sys.path.insert(0, sys.argv[1]); import orchestrator as o\nwith o.orchestrator_run_lock(): print('free')",
+      sandbox.app], { encoding: "utf8", timeout: 15000 });
+    assert.match(lock.stdout, /free/, lock.stderr);
+  } finally {
+    rmSync(sandbox.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
 });

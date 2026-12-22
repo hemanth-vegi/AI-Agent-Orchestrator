@@ -213,13 +213,14 @@ def test_8_explicit_desktop_destination_priority():
 
 
 def test_9_forbidden_system_directory_rejection():
-    """Attempts to write to system directories (e.g. C:\\Windows) are blocked."""
+    """A request to write in C:\\Windows never becomes the target; the default workspace is used."""
     cfg = {"project_path": "C:\\Users\\heman\\AI-Agent-Workspace"}
-    with pytest.raises(ValueError, match="Refusing to execute in Windows system or root drive"):
-        target_resolver.resolve_target_context(
-            "Create a script at C:\\Windows\\System32\\bad.py",
-            cfg=cfg,
-        )
+    context = target_resolver.resolve_target_context(
+        "Create a script at C:\\Windows\\System32\\bad.py",
+        cfg=cfg,
+    )
+    assert context["effective_target_file"] is None
+    assert context["effective_working_dir"] == Path("C:/Users/heman/AI-Agent-Workspace")
 
 
 def test_10_zero_cost_agent_guard():

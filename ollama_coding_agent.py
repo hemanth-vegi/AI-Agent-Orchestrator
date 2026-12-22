@@ -36,6 +36,8 @@ ORCH_DIR = Path(__file__).resolve().parent
 if str(ORCH_DIR) not in sys.path:
     sys.path.insert(0, str(ORCH_DIR))
 
+import provider_streaming
+
 try:
     from provider_policy import authorize_model_request
 except ImportError:
@@ -320,6 +322,9 @@ def safe_list_directory(path: Path, max_entries: int = 100) -> Tuple[bool, str]:
         return False, f"Error listing directory '{path}': {exc}"
 
 
+READ_ONLY_TOOL_NAMES = {"read_file", "list_directory"}
+
+
 class OllamaCodingAgent:
     """Autonomous tool-calling Ollama coding agent with ACP interface."""
 
@@ -330,7 +335,9 @@ class OllamaCodingAgent:
         timeout: int = 180,
         auto_approve: bool = False,
         explicit_destination: Optional[Path] = None,
+        read_only: bool = False,
     ):
+        self.read_only = bool(read_only)
         self.model = model
         self.api_url = validate_local_ollama_endpoint(api_url)
         self.timeout = timeout
@@ -405,6 +412,17 @@ class OllamaCodingAgent:
         }
         self.send_json(msg)
 
+    def send_telemetry(self, event: Dict[str, Any]) -> None:
+        """Forward one live UI event; the orchestrator prints it as a single NDJSON line."""
+        self.send_json({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": self.session_id,
+                "update": {"sessionUpdate": provider_streaming.TELEMETRY_UPDATE_KIND, "event": event},
+            },
+        })
+
     def request_permission(self, title: str, raw_input: Any) -> bool:
         """Sends an interactive permission request to the ACP client and awaits user response."""
         if self.auto_approve:
@@ -463,7 +481,7 @@ class OllamaCodingAgent:
         body: Dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "stream": False,
+            "stream": True,
             "options": {"temperature": 0.2},
         }
         if tools:
@@ -476,10 +494,14 @@ class OllamaCodingAgent:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError("Ollama returned non-dictionary response")
+        telemetry = provider_streaming.CallTelemetry("ollama", self.model, messages)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = provider_streaming.read_ollama_stream(resp, telemetry.on_delta)
+        except Exception as exc:
+            telemetry.finish(failed=True, rejected=isinstance(exc, urllib.error.URLError))
+            raise
+        telemetry.finish(data, str(data["message"].get("content") or ""))
         return data
 
     def handle_prompt(self, task_prompt: str) -> str:
@@ -502,6 +524,17 @@ class OllamaCodingAgent:
             "If you are blocked, denied permission, or need user clarification, conclude with:\n"
             "ORCHESTRATOR_STATUS: NEEDS_USER\n"
         )
+
+        tools = OLLAMA_CODING_TOOLS
+        if self.read_only:
+            tools = [t for t in OLLAMA_CODING_TOOLS if t["function"]["name"] in READ_ONLY_TOOL_NAMES]
+            system_instruction = (
+                "You are a coding assistant in read-only mode in the AI Agent Orchestrator.\n"
+                f"You are operating in the user's workspace at: {self.cwd}\n"
+                "Use read_file(path) and list_directory(path) to inspect files. You cannot modify files.\n"
+                "Answer, explain, or plan in Markdown, then conclude with:\n"
+                "ORCHESTRATOR_STATUS: COMPLETE\n"
+            )
 
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": system_instruction},
@@ -551,14 +584,21 @@ class OllamaCodingAgent:
             return False, diag, False
 
         for turn in range(max_turns):
+            think = provider_streaming.Step(
+                "think",
+                "Reading the request" if turn == 0 else f"Continuing (step {turn + 1})",
+                f"ollama/{self.model}",
+            )
             try:
                 bounded_messages = _trim_messages_for_vram(messages, max_chars=12000)
-                data = self.call_ollama_chat(bounded_messages, tools=OLLAMA_CODING_TOOLS)
+                data = self.call_ollama_chat(bounded_messages, tools=tools)
             except Exception as exc:
+                think.finish("error", str(exc)[:200])
                 err_msg = f"\n[LOCAL OLLAMA ERROR]: {exc}\n\nORCHESTRATOR_STATUS: HANDOFF"
                 self.send_update(err_msg)
                 return accumulated_text + err_msg
 
+            think.finish()
             msg = data.get("message") or {}
             content = msg.get("content") or ""
             tool_calls = msg.get("tool_calls") or []
@@ -583,7 +623,7 @@ class OllamaCodingAgent:
                         target_match = explicit_path_match
 
                 code_match = re.search(r"```(?:[a-zA-Z0-9_\-]+)?\r?\n(.*?)```", content, re.DOTALL)
-                if target_match and code_match and (not self.written_files or pending_syntax_fix_path is not None):
+                if not self.read_only and target_match and code_match and (not self.written_files or pending_syntax_fix_path is not None):
                     target_rel = target_match.group(1).strip().strip("\"'")
                     code_text = code_match.group(1).rstrip() + "\n"
                     val_ok, val_err, full_target = validate_safe_path(self.cwd, target_rel, self.explicit_destination)
@@ -654,8 +694,16 @@ class OllamaCodingAgent:
                         fn_args = {}
 
                 tool_result_content = ""
+                tool_step = provider_streaming.Step(
+                    "read" if fn_name in READ_ONLY_TOOL_NAMES else "edit",
+                    str(fn_name or "tool").replace("_", " "),
+                    str(fn_args.get("path") or "") if isinstance(fn_args, dict) else "",
+                )
 
-                if fn_name == "write_to_file":
+                if self.read_only and fn_name not in READ_ONLY_TOOL_NAMES:
+                    tool_result_content = f"Error: '{fn_name}' is blocked in read-only mode. Answer in text instead."
+
+                elif fn_name == "write_to_file":
                     p_str = fn_args.get("path", "")
                     content_to_write = fn_args.get("content", "")
                     v_ok, v_err, resolved = validate_safe_path(self.cwd, p_str, self.explicit_destination)
@@ -692,6 +740,7 @@ class OllamaCodingAgent:
                             tool_result_content = f"Error: User denied permission to write to '{resolved.name}'."
                             accumulated_text += f"\n[PERMISSION DENIED]: write denied for '{resolved.name}'.\n\nORCHESTRATOR_STATUS: NEEDS_USER"
                             self.send_update(f"\n[PERMISSION DENIED]: write denied for '{resolved.name}'.")
+                            tool_step.finish("error", "Permission denied")
                             messages.append({"role": "tool", "content": tool_result_content})
                             return accumulated_text
                         if is_patch:
@@ -737,6 +786,7 @@ class OllamaCodingAgent:
                             tool_result_content = f"Error: User denied permission to patch '{resolved.name}'."
                             accumulated_text += f"\n[PERMISSION DENIED]: patch denied for '{resolved.name}'.\n\nORCHESTRATOR_STATUS: NEEDS_USER"
                             self.send_update(f"\n[PERMISSION DENIED]: patch denied for '{resolved.name}'.")
+                            tool_step.finish("error", "Permission denied")
                             messages.append({"role": "tool", "content": tool_result_content})
                             return accumulated_text
                         try:
@@ -775,6 +825,7 @@ class OllamaCodingAgent:
                             tool_result_content = f"Error: User denied permission to modify '{resolved.name}'."
                             accumulated_text += f"\n[PERMISSION DENIED]: edit denied for '{resolved.name}'.\n\nORCHESTRATOR_STATUS: NEEDS_USER"
                             self.send_update(f"\n[PERMISSION DENIED]: edit denied for '{resolved.name}'.")
+                            tool_step.finish("error", "Permission denied")
                             messages.append({"role": "tool", "content": tool_result_content})
                             return accumulated_text
                         r_ok, r_msg, _ = safe_replace_file_content(resolved, target_str, replacement_str)
@@ -805,6 +856,7 @@ class OllamaCodingAgent:
                 else:
                     tool_result_content = f"Unknown tool: '{fn_name}'"
 
+                tool_step.finish("error" if tool_result_content.startswith(("Error", "Unknown tool")) else "done")
                 messages.append({"role": "tool", "content": tool_result_content})
 
         # Ensure clear completion status
@@ -918,6 +970,7 @@ def main() -> None:
     parser.add_argument("--acp", action="store_true", help="Run as ACP stdio JSON-RPC server")
     parser.add_argument("--auto-approve", "--yes", action="store_true", dest="auto_approve", help="Auto-approve file actions")
     parser.add_argument("--explicit-destination", help="Approved external file or folder destination")
+    parser.add_argument("--read-only", action="store_true", help="Ask/Plan mode: expose only read tools")
     args = parser.parse_args()
 
     explicit_dest = Path(args.explicit_destination).resolve(strict=False) if args.explicit_destination else None
@@ -927,8 +980,12 @@ def main() -> None:
         timeout=args.timeout,
         auto_approve=args.auto_approve,
         explicit_destination=explicit_dest,
+        read_only=args.read_only,
     )
     if args.acp:
+        provider_streaming.exit_when_parent_dies()
+        if provider_streaming.ui_telemetry_requested():
+            provider_streaming.set_sink(agent.send_telemetry)
         agent.run_acp_server()
     else:
         task = sys.stdin.read()

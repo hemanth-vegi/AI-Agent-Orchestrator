@@ -96,7 +96,7 @@ def test_mcp_task_waits_for_start_approval_without_launching_agents(monkeypatch,
     app.mkdir()
     project.mkdir()
     source_root = Path(__file__).parent
-    for name in ("orchestrator.py", "provider_policy.py", "safety_guard.py", "target_resolver.py"):
+    for name in ("orchestrator.py", "provider_policy.py", "safety_guard.py", "target_resolver.py", "workspace_guard.py", "provider_streaming.py"):
         (app / name).write_bytes((source_root / name).read_bytes())
     safety = {
         "paid_fallback": False,
@@ -136,7 +136,7 @@ def test_missing_task_start_confirmation_stops_before_agent_launch():
         app.mkdir()
         project.mkdir()
         source_root = Path(__file__).parent
-        for name in ("orchestrator.py", "provider_policy.py", "safety_guard.py", "target_resolver.py"):
+        for name in ("orchestrator.py", "provider_policy.py", "safety_guard.py", "target_resolver.py", "workspace_guard.py", "provider_streaming.py"):
             (app / name).write_bytes((source_root / name).read_bytes())
         safety = {
             "paid_fallback": False,

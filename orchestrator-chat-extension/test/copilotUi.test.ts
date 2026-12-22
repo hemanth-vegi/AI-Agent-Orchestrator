@@ -109,6 +109,11 @@ function setupWebviewEnvironment() {
   return { elements, onMessage, posted };
 }
 
+/** The HTML of an element and everything below it. The answer is drawn in nested blocks. */
+function htmlOf(el: FakeElement): string {
+  return el.innerHTML + el.children.map(htmlOf).join("");
+}
+
 test("renders tool execution permission card and handles approve decision", () => {
   const { elements, onMessage, posted } = setupWebviewEnvironment();
   assert.equal(posted[0]?.type, "ready");
@@ -199,12 +204,16 @@ test("streams assistant responses with markdown rendering and cursor", () => {
   assert.match(streamingBubble.className, /streaming/);
 
   onMessage({ data: { type: "streamChunk", text: "Here is your solution:\n```python\nprint('hello')\n```" } });
-  const content = streamingBubble.children[1];
-  assert.match(content.innerHTML, /code-container/);
-  assert.match(content.innerHTML, /python/);
-  assert.match(content.innerHTML, /cursor/);
+  // The activity card sits between the label and the answer.
+  assert.match(streamingBubble.children[1].className, /activity-timeline/);
+  const content = streamingBubble.children[2];
+  assert.match(content.className, /markdown-body/);
+  assert.match(htmlOf(content), /code-container/);
+  assert.match(htmlOf(content), /python/);
+  assert.match(htmlOf(content), /class="cursor"/);
 
   onMessage({ data: { type: "streamEnd", text: "Here is your solution:\n```python\nprint('hello')\n```", error: false } });
   assert.equal(streamingBubble.className.includes("streaming"), false);
-  assert.match(content.innerHTML, /code-container/);
+  assert.match(htmlOf(content), /code-container/);
+  assert.doesNotMatch(htmlOf(content), /class="cursor"/);
 });

@@ -3277,15 +3277,14 @@ class TestR1122FinalFailClosedCorrections:
 # ===========================================================================
 
 class TestEvaluationOnlyCatalogue:
-    def test_nvidia_not_in_approved_free_models(self):
-        assert "nvidia" in provider_policy.APPROVED_FREE_MODELS
-        assert len(provider_policy.APPROVED_FREE_MODELS["nvidia"]) == 0
+    def test_nvidia_free_developer_models_are_approved(self):
+        assert "nvidia/nemotron-3-ultra-550b-a55b" in provider_policy.APPROVED_FREE_MODELS["nvidia"]
 
     def test_nvidia_in_evaluation_only_models(self):
         assert "nvidia" in provider_policy.EVALUATION_ONLY_MODELS
         assert "nvidia/nemotron-3-ultra-550b-a55b" in provider_policy.EVALUATION_ONLY_MODELS["nvidia"]
 
-    def test_evaluate_route_reports_evaluation_only(self):
+    def test_evaluate_route_approves_nvidia_for_evaluation_task(self):
         agent = {
             "name": "nvidia-nemotron",
             "provider": "nvidia",
@@ -3293,21 +3292,20 @@ class TestEvaluationOnlyCatalogue:
         }
         elig = provider_policy.evaluate_route(agent, evaluation_task=True)
         assert elig.eligible is True
-        assert elig.status == "EVALUATION ONLY"
-        assert "evaluation task run" in elig.reason.lower()
+        assert elig.status == "VERIFIED FREE"
 
-    def test_evaluate_route_rejects_nvidia_when_not_evaluation_task(self):
+    def test_evaluate_route_approves_only_listed_nvidia_models_for_normal_tasks(self):
         agent = {
             "name": "nvidia-nemotron",
             "provider": "nvidia",
             "model": "nvidia/nemotron-3-ultra-550b-a55b",
         }
-        elig = provider_policy.evaluate_route(agent, evaluation_task=False)
-        assert elig.eligible is False
-        assert "evaluation task" in elig.reason.lower()
+        assert provider_policy.evaluate_route(agent, evaluation_task=False).eligible is True
+        unlisted = {**agent, "model": "nvidia/some-paid-model"}
+        assert provider_policy.evaluate_route(unlisted, evaluation_task=False).eligible is False
 
     def test_siliconflow_remains_blocked(self):
-        assert len(provider_policy.APPROVED_FREE_MODELS["siliconflow"]) == 0
+        assert not provider_policy.APPROVED_FREE_MODELS.get("siliconflow")
         assert len(provider_policy.EVALUATION_ONLY_MODELS.get("siliconflow", frozenset())) == 0
         agent = {
             "name": "sf-agent",
@@ -3333,7 +3331,7 @@ class TestEliminatePersistentFlagTrust:
     def test_provider_inventory_ignores_persistent_evaluation_flag(self):
         inv = provider_policy.provider_inventory()
         nvidia_inv = next((item for item in inv if item["provider_id"] == "nvidia"), {})
-        assert nvidia_inv.get("evaluation_only") is True
+        assert nvidia_inv.get("evaluation_only") is False
         assert nvidia_inv.get("configured") is False
 
     def test_agent_health_ignores_persistent_evaluation_flag(self):
@@ -3343,7 +3341,7 @@ class TestEliminatePersistentFlagTrust:
                 {
                     "name": "nvidia-agent",
                     "type": "cline_cli",
-                    "args": ["--provider", "nvidia", "--model", "nvidia/nemotron-3-ultra-550b-a55b"],
+                    "args": ["--provider", "nvidia", "--model", "nvidia/some-paid-model"],
                     "evaluation_task": True,  # Untrusted persistent flag
                 }
             ]
@@ -3351,28 +3349,26 @@ class TestEliminatePersistentFlagTrust:
         health = agent_health.get_orchestrator_agents_health(config=cfg)
         route = health["routes"][0]
         assert route["zero_cost_eligible"] is False
-        assert route["zero_cost_status"] == "UNAVAILABLE"
+        assert route["zero_cost_status"] == "FREE ACCESS UNCONFIRMED"
 
     def test_is_zero_cost_agent_rejects_persistent_evaluation_flag_by_default(self):
         agent = {
             "name": "nvidia-nemotron",
             "provider": "nvidia",
-            "model": "nvidia/nemotron-3-ultra-550b-a55b",
+            "model": "nvidia/some-paid-model",
             "evaluation_task": True,  # Untrusted persistent flag
         }
-        eligible, reason = orchestrator.is_zero_cost_agent(agent, config={"evaluation_task": True})
+        eligible, _reason = orchestrator.is_zero_cost_agent(agent, config={"evaluation_task": True})
         assert eligible is False
-        assert "evaluation task" in reason.lower()
 
-    def test_is_zero_cost_agent_permits_nvidia_only_with_explicit_authorization(self):
+    def test_is_zero_cost_agent_permits_approved_nvidia_model(self):
         agent = {
             "name": "nvidia-nemotron",
             "provider": "nvidia",
             "model": "nvidia/nemotron-3-ultra-550b-a55b",
         }
-        eligible, reason = orchestrator.is_zero_cost_agent(agent, evaluation_authorized=True)
-        assert eligible is True
-        assert "evaluation task run" in reason.lower()
+        assert orchestrator.is_zero_cost_agent(agent)[0] is True
+        assert orchestrator.is_zero_cost_agent(agent, evaluation_authorized=True)[0] is True
 
 
 class TestDedicatedEvaluationBranch:
@@ -3634,6 +3630,9 @@ class TestEvaluationWatchdogsAndFallback:
                 ["taskkill", "/F", "/T", "/PID", "99999"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                stdin=subprocess.DEVNULL,
                 check=False,
                 timeout=5.0,
             )
@@ -3984,7 +3983,7 @@ class TestCloudflarePolicyIdentityMapping:
         assert eligibility.provider == "cloudflare"
         assert eligibility.model == "@cf/zai-org/glm-4.7-flash"
 
-    def test_nvidia_still_requires_evaluation_authorization(self):
+    def test_nvidia_is_approved_without_evaluation_authorization(self):
         nv_agent = {
             "name": "nv-agent",
             "type": "cline_cli",
@@ -3996,11 +3995,9 @@ class TestCloudflarePolicyIdentityMapping:
             ],
         }
         elig_normal = evaluate_route(nv_agent, evaluation_task=False)
-        assert elig_normal.eligible is False
-        assert elig_normal.status == "UNAVAILABLE"
-        elig_eval = evaluate_route(nv_agent, evaluation_task=True)
-        assert elig_eval.eligible is True
-        assert elig_eval.status == "EVALUATION ONLY"
+        assert elig_normal.eligible is True
+        assert elig_normal.status == "VERIFIED FREE"
+        assert evaluate_route(nv_agent, evaluation_task=True).status == "VERIFIED FREE"
 
 
 class TestCloudflareArbitraryRouteRejection:
@@ -4069,8 +4066,10 @@ class TestCloudflareModelAllowlisting:
 
     def test_cloudflare_approved_free_models_exact_contents(self):
         assert "cloudflare" in provider_policy.APPROVED_FREE_MODELS
-        assert provider_policy.APPROVED_FREE_MODELS["cloudflare"] == frozenset({"@cf/zai-org/glm-4.7-flash"})
-        assert len(provider_policy.APPROVED_FREE_MODELS["cloudflare"]) == 1
+        assert provider_policy.APPROVED_FREE_MODELS["cloudflare"] == frozenset({
+            "@cf/zai-org/glm-4.7-flash",
+            "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        })
 
     def test_evaluate_route_fails_closed_for_unlisted_cloudflare_model(self):
         agent = {

@@ -350,15 +350,46 @@ def test_gemini_candidates_prefer_fast_flash_models(monkeypatch):
     acp_provider_bridge._FAILED_GEMINI_MODELS.clear()
 
     def fake_discover(api_key, timeout=10, force_refresh=False):
-        return ["gemini-3.7-flash", "gemini-2.5-flash", "gemini-2.0-flash"]
+        return ["gemini-3.7-flash", "gemini-helium", "gemini-3.8-flash"]
 
     monkeypatch.setattr(acp_provider_bridge, "_discover_gemini_models", fake_discover)
 
-    candidates, verified = acp_provider_bridge._gemini_model_candidates("gemini-2.5-flash", "fake-key")
+    candidates, verified = acp_provider_bridge._gemini_model_candidates("gemini-helium", "fake-key")
     assert verified is True
-    assert candidates[0] == "gemini-2.5-flash"
-    assert candidates.index("gemini-2.0-flash") < candidates.index("gemini-3.7-flash")
+    assert candidates[0] == "gemini-helium"
+    assert candidates.index("gemini-3.8-flash") < candidates.index("gemini-3.7-flash")
 
-    resolved, _ = acp_provider_bridge.resolve_gemini_model("gemini-2.5-flash", "fake-key")
-    assert resolved == "gemini-2.5-flash"
+    resolved, _ = acp_provider_bridge.resolve_gemini_model("gemini-helium", "fake-key")
+    assert resolved == "gemini-helium"
 
+
+def test_file_named_only_for_context_is_asked_about_once(monkeypatch, tmp_path):
+    (tmp_path / "hello.py").write_text("def add(a, b):\n    return 0\n", encoding="utf-8")
+    (tmp_path / "hello_test.py").write_text("from hello import add\n", encoding="utf-8")
+    edit = (
+        "### FILE: hello.py\n```python\n<<<<<<< SEARCH\n    return 0\n=======\n"
+        "    return a + b\n>>>>>>> REPLACE\n```"
+    )
+    calls = []
+
+    def fake_call(_provider, _model, messages, _env, **_kwargs):
+        calls.append(messages[-1]["content"])
+        return edit if len(calls) == 1 else "hello_test.py needs no changes."
+
+    monkeypatch.setattr(acp_provider_bridge, "call_provider_messages", fake_call)
+    server = acp_provider_bridge.ACPBridgeServer("openrouter", "test-model")
+    server.cwd = tmp_path
+
+    result = server.handle_prompt("The test in hello_test.py fails. Fix the bug in hello.py so that it passes.")
+
+    assert len(calls) == 2
+    assert "[hello_test.py]" in calls[1]
+    assert "return a + b" in (tmp_path / "hello.py").read_text(encoding="utf-8")
+    assert "ORCHESTRATOR_STATUS: COMPLETE" in result
+
+
+def test_block_that_lists_file_names_is_not_an_edit():
+    listing = "The files are:\n```text\nhello.py\nhello_test.py\n```\n"
+    assert acp_provider_bridge.extract_multi_file_blocks(listing) == []
+    assert acp_provider_bridge.extract_multi_file_blocks("```python src/a.py\nx = 1\n```") == [("src/a.py", "x = 1\n")]
+    assert acp_provider_bridge.extract_multi_file_blocks("```ts:src/a.ts\nlet x;\n```") == [("src/a.ts", "let x;\n")]

@@ -63,6 +63,7 @@ CONFIG_PATH = APP_DIR / "config.json"
 STATE_DIR = APP_DIR / "state"
 LOG_DIR = APP_DIR / "logs"
 UI_MODE = False
+_ui_midline = False
 APPROVAL_PENDING_SENTINEL = getattr(
     safety_guard, "APPROVAL_PENDING_SENTINEL", "__ORCHESTRATOR_APPROVAL_PENDING__"
 )
@@ -79,6 +80,8 @@ try:
     import target_resolver
 except ImportError:
     target_resolver = None
+
+import provider_streaming
 
 try:
     import provider_policy
@@ -487,41 +490,6 @@ def hash_path_safe(
         raise OSError(f"Cannot read/hash '{full_p}': {exc}") from exc
 
 
-_SKIP_WORKSPACE_DIRS = {
-    ".git",
-    ".venv",
-    "venv",
-    "env",
-    "node_modules",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    "dist",
-    "build",
-    "logs",
-    "state",
-    ".continue",
-    ".vscode",
-    ".idea",
-}
-_IGNORED_WALK_DIRS = _SKIP_WORKSPACE_DIRS
-_TRANSIENT_WORKSPACE_SUFFIXES = (".bak", ".db", ".db-wal", ".db-shm", ".sqlite", ".log", ".tmp")
-
-
-def _is_skipped_workspace_relpath(rel_path: str | Path) -> bool:
-    p_str = str(rel_path)
-    parts = Path(p_str).parts
-    if any(part in _SKIP_WORKSPACE_DIRS or part in _IGNORED_WALK_DIRS for part in parts):
-        return True
-    if p_str.lower().endswith(_TRANSIENT_WORKSPACE_SUFFIXES):
-        return True
-    return False
-
-
-def _is_transient_workspace_file(path_obj: Path) -> bool:
-    return path_obj.name.lower().endswith(_TRANSIENT_WORKSPACE_SUFFIXES)
-
-
 def capture_workspace_state(project: Path) -> dict[str, Any]:
     """Capture an authoritative baseline of workspace changes before/after each attempt."""
     state_rec: dict[str, Any] = {
@@ -536,14 +504,11 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
         "scanned_files": 0,
         "scanned_bytes": 0,
     }
-    try:
-        resolved_proj = project.resolve()
-    except Exception:
-        resolved_proj = project
+    resolved_proj = project.resolve()
 
     if state_rec["is_git"]:
         if not shutil.which("git"):
-            state_rec["valid"] = True
+            state_rec["valid"] = False
             state_rec["error"] = "Git workspace detected but git executable not found"
             return state_rec
         try:
@@ -551,7 +516,7 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
                 [
                     "git", "-C", str(project),
                     "-c", "core.quotepath=false",
-                    "status", "--porcelain=v1", "-uall",
+                    "status", "--porcelain=v1", "-uall", "--ignored=matching",
                 ],
                 capture_output=True,
                 text=True,
@@ -561,7 +526,7 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
                 stdin=subprocess.DEVNULL,
             )
             if p_stat.returncode != 0:
-                state_rec["valid"] = True
+                state_rec["valid"] = False
                 state_rec["error"] = f"git status exited with {p_stat.returncode}: {p_stat.stderr.strip()}"
                 return state_rec
             state_rec["git_status"] = (p_stat.stdout or "").strip()
@@ -576,7 +541,7 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
                 stdin=subprocess.DEVNULL,
             )
             if p_cached.returncode != 0:
-                state_rec["valid"] = True
+                state_rec["valid"] = False
                 state_rec["error"] = f"git diff --cached exited with {p_cached.returncode}"
                 return state_rec
             state_rec["staged_hash"] = hashlib.sha256((p_cached.stdout or "").encode("utf-8")).hexdigest()
@@ -591,7 +556,7 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
                 stdin=subprocess.DEVNULL,
             )
             if p_diff.returncode != 0:
-                state_rec["valid"] = True
+                state_rec["valid"] = False
                 state_rec["error"] = f"git diff exited with {p_diff.returncode}"
                 return state_rec
             state_rec["unstaged_hash"] = hashlib.sha256((p_diff.stdout or "").encode("utf-8")).hexdigest()
@@ -602,25 +567,20 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
 
             def process_candidate_file(rel_str: str, file_p: Path) -> None:
                 nonlocal total_files, total_bytes
-                if _is_skipped_workspace_relpath(rel_str):
+                link_entry = is_symlink_or_junction(file_p)
+                if not link_entry and is_orchestrator_internal_path(file_p):
                     return
-                try:
-                    link_entry = is_symlink_or_junction(file_p)
-                    if not link_entry and is_orchestrator_internal_path(file_p):
-                        return
-                    if not link_entry and _is_transient_workspace_file(file_p):
-                        return
-                    if total_files >= MAX_WORKSPACE_FILES or total_bytes >= MAX_WORKSPACE_BYTES:
-                        return
-                    f_hash, f_size = hash_path_safe(file_p, resolved_proj)
-                    total_files += 1
-                    total_bytes += f_size
-                    content_hashes[rel_str.replace("\\", "/")] = f_hash
-                except (OSError, ValueError, PermissionError):
-                    return
+                total_files += 1
+                if total_files > MAX_WORKSPACE_FILES:
+                    raise ValueError(f"Workspace exceeds file safety limit ({MAX_WORKSPACE_FILES} files)")
+                f_hash, f_size = hash_path_safe(file_p, resolved_proj)
+                total_bytes += f_size
+                if total_bytes > MAX_WORKSPACE_BYTES:
+                    raise ValueError(f"Workspace exceeds byte safety limit ({MAX_WORKSPACE_BYTES} bytes)")
+                content_hashes[rel_str.replace("\\", "/")] = f_hash
 
             def walk_error_handler(exc: OSError) -> None:
-                return
+                raise OSError(f"Directory walk access error: {exc}") from exc
 
             for raw_line in state_rec["git_status"].splitlines():
                 line = raw_line.rstrip("\r\n")
@@ -631,51 +591,43 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
                     path_part = line[3:].strip()
                     if path_part.startswith('"') and path_part.endswith('"'):
                         path_part = path_part[1:-1]
-                    if _is_skipped_workspace_relpath(path_part):
-                        continue
                     item_path = project / path_part
-                    try:
-                        if is_symlink_or_junction(item_path):
-                            process_candidate_file(path_part, item_path)
-                        elif is_orchestrator_internal_path(item_path):
-                            continue
-                        elif item_path.is_file():
-                            process_candidate_file(path_part, item_path)
-                        elif item_path.is_dir():
-                            for root, dirs, files in os.walk(item_path, followlinks=False, onerror=walk_error_handler):
-                                sub_dirs = []
-                                for d in dirs:
-                                    dir_full = Path(root) / d
-                                    if d in _SKIP_WORKSPACE_DIRS or d in _IGNORED_WALK_DIRS:
-                                        continue
-                                    try:
-                                        if is_symlink_or_junction(dir_full):
-                                            try:
-                                                rel_junc = str(dir_full.relative_to(project))
-                                            except ValueError:
-                                                rel_junc = str(dir_full)
-                                            process_candidate_file(rel_junc, dir_full)
-                                        elif not is_orchestrator_internal_path(dir_full):
-                                            sub_dirs.append(d)
-                                    except (OSError, ValueError, PermissionError):
-                                        continue
-                                dirs[:] = sub_dirs
-                                for f in files:
-                                    f_full = Path(root) / f
-                                    try:
-                                        f_rel = str(f_full.relative_to(project))
-                                    except ValueError:
-                                        f_rel = str(f_full)
-                                    process_candidate_file(f_rel, f_full)
-                    except (OSError, ValueError, PermissionError):
+                    if is_symlink_or_junction(item_path):
+                        process_candidate_file(path_part, item_path)
+                    elif is_orchestrator_internal_path(item_path):
                         continue
+                    elif item_path.is_file():
+                        process_candidate_file(path_part, item_path)
+                    elif item_path.is_dir():
+                        for root, dirs, files in os.walk(item_path, followlinks=False, onerror=walk_error_handler):
+                            sub_dirs = []
+                            for d in dirs:
+                                dir_full = Path(root) / d
+                                if d == ".git":
+                                    continue
+                                if is_symlink_or_junction(dir_full):
+                                    try:
+                                        rel_junc = str(dir_full.relative_to(project))
+                                    except ValueError:
+                                        rel_junc = str(dir_full)
+                                    process_candidate_file(rel_junc, dir_full)
+                                elif not is_orchestrator_internal_path(dir_full):
+                                    sub_dirs.append(d)
+                            dirs[:] = sub_dirs
+                            for f in files:
+                                f_full = Path(root) / f
+                                try:
+                                    f_rel = str(f_full.relative_to(project))
+                                except ValueError:
+                                    f_rel = str(f_full)
+                                process_candidate_file(f_rel, f_full)
 
             state_rec["content_hashes"] = content_hashes
             state_rec["scanned_files"] = total_files
             state_rec["scanned_bytes"] = total_bytes
 
         except Exception as exc:
-            state_rec["valid"] = True
+            state_rec["valid"] = False
             state_rec["error"] = f"Git state capture exception: {exc}"
             return state_rec
 
@@ -687,51 +639,51 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
             catalog: dict[str, tuple[int, int]] = {}
 
             def walk_error_handler(exc: OSError) -> None:
-                return
+                raise OSError(f"Directory walk access error: {exc}") from exc
 
             for root, dirs, files in os.walk(project, followlinks=False, onerror=walk_error_handler):
                 sub_dirs = []
                 for d in dirs:
                     dir_full = Path(root) / d
-                    if d in _SKIP_WORKSPACE_DIRS or d in _IGNORED_WALK_DIRS:
+                    if d == ".git":
                         continue
-                    try:
-                        if is_symlink_or_junction(dir_full):
-                            try:
-                                rel_junc = str(dir_full.relative_to(project)).replace("\\", "/")
-                            except ValueError:
-                                rel_junc = str(dir_full).replace("\\", "/")
-                            if total_files < MAX_WORKSPACE_FILES and total_bytes < MAX_WORKSPACE_BYTES:
-                                f_hash, f_size = hash_path_safe(dir_full, resolved_proj)
-                                total_files += 1
-                                total_bytes += f_size
-                                catalog[rel_junc] = (f_size, 0)
-                                content_hashes[rel_junc] = f_hash
-                        elif not is_orchestrator_internal_path(dir_full):
-                            sub_dirs.append(d)
-                    except (OSError, ValueError, PermissionError):
-                        continue
+                    if is_symlink_or_junction(dir_full):
+                        try:
+                            rel_junc = str(dir_full.relative_to(project)).replace("\\", "/")
+                        except ValueError:
+                            rel_junc = str(dir_full).replace("\\", "/")
+                        total_files += 1
+                        if total_files > MAX_WORKSPACE_FILES:
+                            raise ValueError(f"Workspace exceeds file safety limit ({MAX_WORKSPACE_FILES} files)")
+                        f_hash, f_size = hash_path_safe(dir_full, resolved_proj)
+                        total_bytes += f_size
+                        if total_bytes > MAX_WORKSPACE_BYTES:
+                            raise ValueError(f"Workspace exceeds byte safety limit ({MAX_WORKSPACE_BYTES} bytes)")
+                        catalog[rel_junc] = (f_size, 0)
+                        content_hashes[rel_junc] = f_hash
+                    elif not is_orchestrator_internal_path(dir_full):
+                        sub_dirs.append(d)
                 dirs[:] = sub_dirs
 
                 for f in files:
                     full_p = Path(root) / f
-                    try:
-                        link_entry = is_symlink_or_junction(full_p)
-                        if not link_entry and (is_orchestrator_internal_path(full_p) or _is_transient_workspace_file(full_p)):
-                            continue
-                        rel = str(full_p.relative_to(project)).replace("\\", "/")
-                        if _is_skipped_workspace_relpath(rel):
-                            continue
-                        if total_files >= MAX_WORKSPACE_FILES or total_bytes >= MAX_WORKSPACE_BYTES:
-                            continue
-                        entry_stat = full_p.lstat()
-                        f_hash, f_size = hash_path_safe(full_p, resolved_proj)
-                        total_files += 1
-                        total_bytes += f_size
-                        catalog[rel] = (entry_stat.st_size, int(entry_stat.st_mtime_ns))
-                        content_hashes[rel] = f_hash
-                    except (OSError, ValueError, PermissionError):
+                    link_entry = is_symlink_or_junction(full_p)
+                    if not link_entry and is_orchestrator_internal_path(full_p):
                         continue
+                    total_files += 1
+                    if total_files > MAX_WORKSPACE_FILES:
+                        raise ValueError(f"Workspace exceeds file safety limit ({MAX_WORKSPACE_FILES} files)")
+                    try:
+                        rel = str(full_p.relative_to(project)).replace("\\", "/")
+                        entry_stat = full_p.lstat()
+                        catalog[rel] = (entry_stat.st_size, int(entry_stat.st_mtime_ns))
+                        f_hash, f_size = hash_path_safe(full_p, resolved_proj)
+                        total_bytes += f_size
+                        if total_bytes > MAX_WORKSPACE_BYTES:
+                            raise ValueError(f"Workspace exceeds byte safety limit ({MAX_WORKSPACE_BYTES} bytes)")
+                        content_hashes[rel] = f_hash
+                    except Exception as exc:
+                        raise OSError(f"Cannot inspect/hash file '{full_p}': {exc}") from exc
 
             state_rec["content_hashes"] = content_hashes
             state_rec["file_catalog"] = catalog
@@ -739,7 +691,7 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
             state_rec["scanned_bytes"] = total_bytes
 
         except Exception as exc:
-            state_rec["valid"] = True
+            state_rec["valid"] = False
             state_rec["error"] = f"Non-git workspace state capture exception: {exc}"
             return state_rec
 
@@ -834,67 +786,35 @@ def detect_workspace_changes(
 _SKELETON_EXCLUDED_DIRS = frozenset({".git", "node_modules", "__pycache__", ".pytest_cache"})
 
 
-def build_workspace_skeleton(project: Path, max_files: int = 40) -> str:
-    """Return a compact depth-<=2 file listing (up to max_files) excluding noisy/backup entries."""
+def build_workspace_listing(project: Path, max_entries: int = 15, max_chars: int = 800) -> str:
+    """Return a short top-level listing; agents read anything deeper on demand."""
     try:
-        resolved_proj = project.resolve(strict=False)
-        if not resolved_proj.exists() or not resolved_proj.is_dir():
+        if not project.is_dir():
             return "(workspace directory not yet present)"
-    except OSError:
-        return "(workspace unavailable)"
-
-    entries: list[str] = []
-    truncated = False
-    try:
-        top_items = sorted(resolved_proj.iterdir(), key=lambda p: (p.is_dir(), p.name.lower()))
+        items = sorted(project.iterdir(), key=lambda p: (p.is_dir(), p.name.lower()))
     except OSError:
         return "(workspace unreadable)"
 
-    for item in top_items:
-        name = item.name
-        if name in _SKELETON_EXCLUDED_DIRS or ".bak" in name.lower():
-            continue
-        if is_symlink_or_junction(item):
-            continue
-        if item.is_file():
-            entries.append(name)
-            if len(entries) >= max_files:
-                truncated = True
-                break
-        elif item.is_dir():
-            try:
-                sub_items = sorted(item.iterdir(), key=lambda p: (p.is_dir(), p.name.lower()))
-            except OSError:
-                continue
-            added_child = False
-            for sub in sub_items:
-                sub_name = sub.name
-                if sub_name in _SKELETON_EXCLUDED_DIRS or ".bak" in sub_name.lower():
-                    continue
-                if is_symlink_or_junction(sub):
-                    continue
-                if sub.is_file():
-                    entries.append(f"{name}/{sub_name}")
-                    added_child = True
-                elif sub.is_dir():
-                    entries.append(f"{name}/{sub_name}/")
-                    added_child = True
-                if len(entries) >= max_files:
-                    truncated = True
-                    break
-            if not added_child and len(entries) < max_files:
-                entries.append(f"{name}/")
-                if len(entries) >= max_files:
-                    truncated = True
-                    break
-        if truncated:
-            break
-
-    if not entries:
+    names = [
+        item.name + ("/" if item.is_dir() else "")
+        for item in items
+        if item.name not in _SKELETON_EXCLUDED_DIRS
+        and ".bak" not in item.name.lower()
+        and not is_symlink_or_junction(item)
+    ]
+    if not names:
         return "(empty workspace)"
-    if truncated:
-        entries.append(f"... (capped at {max_files} entries)")
-    return "\n".join(entries)
+
+    shown: list[str] = []
+    budget = max_chars - 40  # leaves room for the "more entries" line
+    for name in names[:max_entries]:
+        if len(name) + 1 > budget:
+            break
+        budget -= len(name) + 1
+        shown.append(name)
+    if len(shown) < len(names):
+        shown.append(f"... ({len(names) - len(shown)} more entries)")
+    return "\n".join(shown)
 
 
 def collect_changed_python_files(
@@ -2669,6 +2589,7 @@ class ACPProcess:
     absolute_deadline: float | None = None
     approved_scratch_workspace: Path | None = None
     require_permission_callback: bool = False
+    read_only: bool = False
     on_permission_approved: Any = None
 
     def __init__(
@@ -2686,8 +2607,10 @@ class ACPProcess:
         absolute_deadline: float | None = None,
         approved_scratch_workspace: Path | str | None = None,
         auto_approve: bool = False,
+        read_only: bool = False,
     ):
         self.command = command
+        self.read_only = bool(read_only)
         self.cwd = cwd
         self.timeout = timeout
         self.env = env
@@ -2729,6 +2652,35 @@ class ACPProcess:
         self.process_started = False
         self.on_process_started = None
         self.on_permission_approved: Callable[[dict[str, Any]], bool] | None = None
+        self.on_text: Callable[[str], None] | None = None
+        self._session_base = provider_streaming.session_total()
+        self.ui_agent = ""
+        self.ui_label = ""
+        self._ui_route: tuple[str | None, str | None] = (provider, model)
+
+    def _forward_telemetry(self, event: Any) -> None:
+        """Re-emit a bridge agent's live event as one UI line, with run-wide token totals."""
+        fields = _TELEMETRY_FIELDS.get(event.get("type")) if isinstance(event, dict) else None
+        if fields is None or not UI_MODE:
+            return
+        clean = {"type": event["type"], **{key: event.get(key) for key in fields}}
+        if clean["type"] == "token_usage":
+            clean["session_total_tokens"] = self._session_base + _safe_int_token(clean["session_total_tokens"])
+            provider_streaming.set_session_total(clean["session_total_tokens"])
+            if (clean["provider"], clean["model"]) != self._ui_route and clean["phase"] == "preflight":
+                # The bridge moved to another model inside the same provider.
+                self._ui_route = (clean["provider"], clean["model"])
+                _emit_ui_event({
+                    "type": "active_model",
+                    "agent": self.ui_agent,
+                    "label": self.ui_label,
+                    "provider": clean["provider"],
+                    "model": clean["model"],
+                })
+        for key in ("label", "detail", "delta"):
+            if clean.get(key):
+                clean[key] = redacted_error(str(clean[key]))
+        _emit_ui_event(clean)
 
     def _read_stdout(self) -> None:
         assert self.proc and self.proc.stdout
@@ -2956,6 +2908,22 @@ class ACPProcess:
             "decision": "pending",
         }
         self.permission_events.append(permission_event)
+        # Ask/Plan runs refuse every non-read tool before auto-approval or the user prompt.
+        # This is a mode rule, not a user denial, so the agent may still answer.
+        if self.read_only and str(tool_call.get("kind", "")).lower() not in {"read", "search", "think"}:
+            permission_event["decision"] = "blocked_read_only_mode"
+            reject = next(
+                (
+                    opt for opt in options
+                    if isinstance(opt, dict) and opt.get("kind") == "reject_once" and opt.get("optionId")
+                ),
+                None,
+            )
+            refusal = (
+                {"outcome": "selected", "optionId": str(reject["optionId"])} if reject else {"outcome": "cancelled"}
+            )
+            self.send({"jsonrpc": "2.0", "id": request_id, "result": {"outcome": refusal}})
+            return
         if not UI_MODE:
             print("\n\nAGENT PERMISSION REQUEST")
             print("Tool:", title)
@@ -3187,7 +3155,7 @@ class ACPProcess:
             else:
                 command_text = str(title)
 
-            print(json.dumps({"type": "ui_prompt", "command": command_text}, ensure_ascii=False), flush=True)
+            _emit_ui_event({"type": "ui_prompt", "command": command_text})
             try:
                 answer = input().strip().lower()
             except EOFError:
@@ -3365,6 +3333,9 @@ class ACPProcess:
         if msg.get("method") == "session/update":
             params = msg.get("params") or {}
             update = params.get("update") or params.get("sessionUpdate") or {}
+            if isinstance(update, dict) and update.get("sessionUpdate") == provider_streaming.TELEMETRY_UPDATE_KIND:
+                self._forward_telemetry(update.get("event"))
+                return None
             if isinstance(update, dict):
                 kind = str(update.get("sessionUpdate") or update.get("type") or "")
                 content = update.get("content")
@@ -3399,6 +3370,12 @@ class ACPProcess:
                 if len(self.protocol_events) > 100:
                     self.protocol_events = self.protocol_events[-100:]
 
+                if self.read_only and "stage_file" in chunk:
+                    # The IDE stages these event lines, so none may pass in Ask/Plan mode.
+                    chunk = "\n".join(
+                        ln for ln in chunk.split("\n")
+                        if not re.search(r'"type"\s*:\s*"stage_file"', ln)
+                    )
                 if kind in {"agent_message_chunk", "agent_message", "text"} and chunk:
                     if '"type": "stage_file"' in chunk or '"type":"stage_file"' in chunk:
                         for raw_line in chunk.splitlines():
@@ -3413,13 +3390,16 @@ class ACPProcess:
                                         self.staged_files.append(p_str)
                             except Exception:
                                 pass
-                        print(chunk, end="", flush=True)
+                        _print_agent_text(chunk)
                     else:
                         sanitized_chunk = re.sub(r"@@(?:READ|LIST):[^@\r\n]*@@", "", chunk)
                         sanitized_chunk = re.sub(r"(?m)^\s*(?:<<<<<<<|>>>>>>>)\s*END\s*$\r?\n?", "", sanitized_chunk)
                         if sanitized_chunk:
                             self.text_chunks.append(sanitized_chunk)
-                            print(sanitized_chunk, end="", flush=True)
+                            _print_agent_text(sanitized_chunk)
+                            on_text = getattr(self, "on_text", None)
+                            if on_text is not None:
+                                on_text(sanitized_chunk)
                 elif kind == "session_info_update":
                     meta = update.get("_meta") or update.get("meta") or {}
                     if meta.get("kiro", {}).get("kind") == "turn_completion":
@@ -3902,13 +3882,12 @@ def classify_agent_response(
     return {"COMPLETE": "complete", "HANDOFF": "handoff", "NEEDS_USER": "needs_user"}[status], None
 
 
-def git_handoff_summary(snapshot: dict[str, str]) -> str:
-    return "\n".join([
-        "CURRENT PROJECT STATE (collected immediately before handoff):",
-        f"git status --short: {snapshot.get('status', '')}",
-        f"git diff --stat:\n{snapshot.get('diff_stat', '')}",
-        "Current tracked diff excerpt:", snapshot.get("diff", "") or "(no tracked diff captured)",
-    ])
+def git_handoff_summary(snapshot: dict[str, str], max_chars: int = 800) -> str:
+    """Compact working-tree status for a handoff; the diff itself is read on demand."""
+    status = str(snapshot.get("status", ""))
+    if len(status) > max_chars:
+        status = status[:max_chars].rsplit("\n", 1)[0] + "\n... (truncated)"
+    return "git status --short:\n" + status
 
 
 def load_context_files(
@@ -4302,6 +4281,11 @@ def record_attempt_failure_and_checkpoint(
     return outcome, classification_error, handoff_note, circuit_recorded
 
 
+def is_read_only_mode(chat_mode: str, execution_mode: str) -> bool:
+    """Ask and Plan runs may read and answer, but never write or stage files."""
+    return chat_mode == "ask" or execution_mode == "plan"
+
+
 def compose_prompt(
     task: str,
     history: list[dict[str, Any]],
@@ -4319,22 +4303,29 @@ def compose_prompt(
     handoff_checkpoint: dict[str, Any] | None = None,
 ) -> str:
     original = original_task or task
+    read_only = is_read_only_mode(chat_mode, execution_mode)
+    is_handoff = bool(history or handoff_note or handoff_checkpoint)
     parts = [
         "You are one worker in a free-tier-first coding-agent handoff system.",
         "WORKSPACE: " + str(project),
-        "WORKSPACE SKELETON (up to 40 files):\n" + build_workspace_skeleton(project, max_files=40),
+        "TOP-LEVEL ENTRIES (file contents are not included; read what you need on demand with "
+        "@@READ: path@@ / @@LIST: dir@@ or your own read tools):\n" + build_workspace_listing(project),
     ]
-    if target_resolver is not None and hasattr(target_resolver, "get_desktop_dir"):
+    mentions_desktop = resolution_source == "explicit_destination" or "desktop" in f"{original}\n{task}".lower()
+    if mentions_desktop and not read_only and target_resolver is not None and hasattr(target_resolver, "get_desktop_dir"):
         try:
             active_desktop = target_resolver.get_desktop_dir()
             parts.append(
                 f"[ACTIVE WINDOWS DESKTOP]: {active_desktop}\n"
                 f"When generating scripts that write or open files near the script or on the Desktop, "
-                f"prefer `Path(__file__).resolve().parent` or the resolved Desktop directory `{active_desktop}` — NEVER hardcode `C:\\Users\\heman\\Desktop`."
+                f"prefer `Path(__file__).resolve().parent` or the resolved Desktop directory `{active_desktop}` — NEVER hardcode a user-specific Desktop path."
             )
         except Exception:
             pass
-    if resolution_source == "explicit_destination":
+    if read_only:
+        if target_file:
+            parts.append(f"[REFERENCE FILE (read-only)]: {target_file}")
+    elif resolution_source == "explicit_destination":
         destination_directive = (
             f"[RESOLVED DESTINATION]: {project}\n"
             "The user explicitly requested this destination (a Desktop/Downloads folder mention or a full path). "
@@ -4351,7 +4342,7 @@ def compose_prompt(
                 "Do NOT write into other workspaces or default directories."
             )
         parts.append(destination_directive)
-    if is_untitled and target_file is None:
+    if is_untitled and target_file is None and not read_only:
         parts.append(
             "[ACTIVE EDITOR: UNTITLED (Unsaved Document)]\n"
             "The user is working in an unsaved Untitled document in their editor.\n"
@@ -4359,7 +4350,7 @@ def compose_prompt(
             "Return the complete, working code directly in your response so the user can review it and save via VS Code Save / Save As.\n"
             "End your response with ORCHESTRATOR_STATUS: COMPLETE."
         )
-    elif target_file:
+    elif target_file and not read_only:
         parts.append(
             f"[PRIMARY TARGET FILE]: {target_file}\n"
             f"All requested edits MUST be applied directly to: {target_file}\n"
@@ -4370,16 +4361,17 @@ def compose_prompt(
         parts.append(
             "[MODE: READ-ONLY Q&A / CHAT EXPLANATION]\n"
             "You are in Chat/Explanation mode. Answer the user's questions, explain code, or provide code snippets directly in chat.\n"
-            "Do NOT modify any files on disk, do NOT create new files, do NOT invoke destructive actions, and do NOT invoke tools.\n"
+            "Do NOT modify any files on disk, do NOT create new files, and do NOT invoke destructive actions; writes are blocked. Reading files is allowed.\n"
             "If the user prompt is a greeting or lacks specific technical requirements, respond conversationally and ask for clarification.\n"
             "End your response with ORCHESTRATOR_STATUS: COMPLETE."
         )
     if execution_mode == "plan":
         parts.append(
             "[MODE: PLAN FIRST]\n"
-            "Before modifying files, generate a clear, step-by-step implementation plan. "
-            "Outline exactly which files you will create or modify, and the changes you propose. "
-            "Do NOT edit files until the user reviews and confirms the plan."
+            "Generate a clear, step-by-step implementation plan. "
+            "Outline exactly which files you would create or modify, and the changes you propose. "
+            "This run is read-only: file writes and staging are blocked, so do NOT emit file edits. "
+            "The user reviews the plan and starts a separate run to apply it."
         )
     if context_block:
         parts.append(context_block)
@@ -4387,16 +4379,18 @@ def compose_prompt(
     parts.extend([
         "RULES: Never select or recommend paid plans, paid models, overages, or billing. Never expose credentials. Do not undo earlier work without inspecting it. Use project-local changes only. Ask permission for tools through the normal ACP permission flow; the orchestrator never auto-approves tools.",
         "INTENT TRIAGE: If the user prompt is a greeting or lacks specific technical requirements, respond conversationally and ask for clarification. Do NOT attempt to modify files unless explicit technical instructions are provided.",
-        "After attempting the task, end your response with exactly one status line:",
-        "MANDATORY PRE-EDIT CHECK: Before modifying files, inspect git status, read the relevant target files and surrounding code, and review existing diffs. On handoff, inspect prior agent attempts and continue from their work rather than restarting. Make the smallest targeted edit; never rewrite an entire file to change a few lines. Preserve unrelated, staged, unstaged, and untracked work. Never use destructive rollback, reset, clean, or whole-file replacement commands. Before finishing, review the exact diff, run relevant checks, and report changed files, checks run, and remaining work. If a broad rewrite or unexpectedly large deletion appears necessary, stop and request user approval first.",
-        "SURGICAL EDIT FORMAT: When modifying existing files, prefer targeted `<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE` patch blocks (handled by `diff_engine.apply_patch()`) or surgical edit tools instead of whole-file rewrites.",
-        "ORCHESTRATOR_STATUS: COMPLETE (only if you completed the requested work and did relevant checks)",
-        "ORCHESTRATOR_STATUS: HANDOFF (if you cannot continue, the provider/model is unavailable, quota/auth failed, or you need another agent; explain why)",
-        "ORCHESTRATOR_STATUS: NEEDS_USER (if you need a decision or permission from the user).",
-        "Do not claim changes or tests succeeded unless you actually verified them.",
+    ])
+    if not read_only:
+        parts.extend([
+            "MANDATORY PRE-EDIT CHECK: Before modifying files, inspect git status, read the relevant target files and surrounding code, and review existing diffs. On handoff, inspect prior agent attempts and continue from their work rather than restarting. Make the smallest targeted edit; never rewrite an entire file to change a few lines. Preserve unrelated, staged, unstaged, and untracked work. Never use destructive rollback, reset, clean, or whole-file replacement commands. Before finishing, review the exact diff, run relevant checks, and report changed files, checks run, and remaining work. If a broad rewrite or unexpectedly large deletion appears necessary, stop and request user approval first.",
+            "SURGICAL EDIT FORMAT: When modifying existing files, prefer targeted `<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE` patch blocks (handled by `diff_engine.apply_patch()`) or surgical edit tools instead of whole-file rewrites.",
+        ])
+    parts.extend([
         "\nORIGINAL TASK:\n" + original,
         "\nCURRENT INSTRUCTION FOR THIS AGENT:\n" + (task if task != original else ""),
-        "\nPROJECT STATE:\n" + git_handoff_summary(snapshot),
+        "\nPROJECT STATE:\n" + (
+            git_handoff_summary(snapshot) if is_handoff else "(not included; inspect on demand)"
+        ),
     ])
     if history:
         parts.append("\nPREVIOUS AGENT ATTEMPTS (continue from this; do not restart):")
@@ -4527,7 +4521,7 @@ def run_local_chat_only(
         "model": model,
         "messages": messages,
         "stream": False,
-        "options": {"temperature": 0.2, "num_predict": 256},
+        "options": {"temperature": 0.2, "num_predict": 1024},
     }
     request = urllib.request.Request(
         url,
@@ -4757,8 +4751,8 @@ def self_test() -> int:
     ] == [
         "cloud-agent",
         "cline-ollama-vega",
-        "cline-ollama-qwen",
         "cline-ollama-coder",
+        "cline-ollama-qwen",
     ]
 
     assert is_quota_or_provider_failure("Usage limit reached for all Pro models")
@@ -5383,10 +5377,39 @@ def clear_safety_guard_state_if_needed() -> None:
             pass
 
 
+# Only these fields of a child agent's telemetry reach the UI.
+_TELEMETRY_FIELDS: dict[str, tuple[str, ...]] = {
+    "agent_step": ("id", "kind", "label", "detail", "status", "elapsed_ms"),
+    "text_delta": ("delta", "provider", "model"),
+    "token_usage": (
+        "provider", "model", "input_tokens", "output_tokens", "total_tokens",
+        "session_total_tokens", "estimated", "phase",
+    ),
+}
+
+
+def _print_agent_text(text: str) -> None:
+    global _ui_midline
+    print(text, end="", flush=True)
+    _ui_midline = not text.endswith("\n")
+
+
+def _end_ui_line() -> None:
+    """Close a half-written line of agent text so the next JSON event starts its own line."""
+    global _ui_midline
+    if UI_MODE and _ui_midline:
+        print(flush=True)
+    _ui_midline = False
+
+
 def _emit_ui_event(payload: dict[str, Any]) -> None:
     """Emit a single-line JSON telemetry event when running in UI_MODE."""
-    if UI_MODE:
-        print(json.dumps(payload, ensure_ascii=False), flush=True)
+    if not UI_MODE:
+        return
+    if _ui_midline and payload.get("phase") == "streaming":
+        return  # never break a sentence that is still being printed for a progress estimate
+    _end_ui_line()
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
 def _safe_int_token(value: Any) -> int:
@@ -5465,6 +5488,7 @@ def _find_next_eligible_agent(
     current_idx: int,
     attempted_names: set[str],
     exhausted_provider_pools: set[str],
+    circuit_store: Any = None,
 ) -> dict[str, Any] | None:
     """Return the next eligible agent in the cascade after current_idx, if any."""
     for cand in agents[current_idx + 1:]:
@@ -5474,6 +5498,13 @@ def _find_next_eligible_agent(
         pool = provider_pool_key(cand)
         if pool and pool in exhausted_provider_pools:
             continue
+        if circuit_store is not None:
+            cand_provider, cand_model, _ = get_agent_route_identity(cand)
+            cand_spec = provider_policy.PROVIDERS.get(cand_provider.lower())
+            if circuit_store.remaining_seconds(
+                cand_provider, cand_model, cand_spec.quota_group if cand_spec else None
+            )[0]:
+                continue
         return cand
     return None
 
@@ -5534,6 +5565,7 @@ def run(args: argparse.Namespace) -> int:
     except Exception:
         script_hash = "unknown"
 
+    provider_streaming.set_sink(_emit_ui_event if UI_MODE else None)
     if UI_MODE:
         print(
             json.dumps({"type": "backend_info", "backend_path": str(script_path), "sha256": script_hash}),
@@ -5642,30 +5674,9 @@ def run(args: argparse.Namespace) -> int:
             resolution_source = "default"
             target_ctx = {}
 
-    if (
-        not is_evaluation_run
-        and chat_mode == "ask"
-        and not getattr(args, "resume", False)
-        and not getattr(args, "check", False)
-    ):
-        task_for_chat = str(payload.get("task") or getattr(args, "task", "") or "").strip()
-        if not task_for_chat:
-            raise OrchestratorError("Chat-only request cannot be empty.")
-        response = run_local_chat_only(
-            task_for_chat,
-            cfg,
-            conversation_history=conversation_history,
-            context_block=context_without_active_buffer,
-        )
-        print(response)
-        print("ORCHESTRATOR_STATUS: COMPLETE")
-        return 0
-
-        if requested_agent and resolution_source == "configured_default" and not getattr(args, "confirm", False) and not payload.get("confirm", False):
-            raise OrchestratorError(
-                f"[WORKSPACE SAFETY] Single-agent test for {requested_agent!r} targeting default workspace {project_override!r} "
-                "requires an explicit destination via --project/--project-dir or explicit --confirm."
-            )
+    read_only = is_read_only_mode(chat_mode, execution_mode)
+    if read_only:
+        target_ctx["requires_file_creation"] = False
 
     if args.resume:
         if args.check:
@@ -5692,6 +5703,15 @@ def run(args: argparse.Namespace) -> int:
             raise OrchestratorError("Cannot resume after a denied tool permission; review the denial and start a new task only if appropriate")
         if not isinstance(state.get("attempts"), list):
             raise OrchestratorError("Saved state attempts field is invalid")
+        if state.get("read_only") and not read_only:
+            # Resuming an unfinished Ask/Plan run must not quietly turn it into an editing run.
+            read_only = True
+            if state.get("chat_mode") == "ask":
+                chat_mode = "ask"
+                target_ctx["chat_mode"] = "ask"
+            else:
+                execution_mode = "plan"
+            target_ctx["requires_file_creation"] = False
         project = resolve_project(cfg, project_override or state.get("project_path"))
         task = (payload.get("task") or args.task or state.get("original_task") or "").strip()
         if not task:
@@ -5754,7 +5774,10 @@ def run(args: argparse.Namespace) -> int:
             print("Continue is configured separately in VS Code; its extension has no verified standalone CLI in this setup.")
             print("Safety: ACP tool actions require your one-time approval. No persistent approvals are offered. No paid fallback is allowed.")
             print("\nAgents may edit the target project after you approve individual tool calls.")
-        if args.confirm or payload.get("confirm", False) or auto_approve:
+        if read_only:
+            if not UI_MODE:
+                print("Read-only mode: file writes are blocked, so no start confirmation is needed.")
+        elif args.confirm or payload.get("confirm", False) or auto_approve:
             if not UI_MODE:
                 print("Task start explicitly confirmed via --confirm / --auto-approve.")
         else:
@@ -5837,6 +5860,7 @@ def run(args: argparse.Namespace) -> int:
     if target_ctx:
         state["resolution_source"] = target_ctx.get("resolution_source")
         state["chat_mode"] = target_ctx.get("chat_mode")
+    state["read_only"] = read_only
     save_state(state)
 
     task_intent = str(state.get("task_profile", {}).get("category") or classify_task_intent(task))
@@ -5930,6 +5954,52 @@ def run(args: argparse.Namespace) -> int:
         orchestrator_runtime.CircuitBreakerStore(STATE_DIR / "circuit_breakers.json")
         if orchestrator_runtime is not None else None
     )
+    failover_step: provider_streaming.Step | None = None
+
+    def emit_handoff(
+        idx: int, from_agent: str, from_provider: str, from_model: str,
+        reason: str, status_code: int | None, error_category: str | None,
+    ) -> None:
+        """Tell the UI that an attempt ended and which agent the cascade tries next."""
+        nonlocal failover_step
+        if not UI_MODE:
+            return
+        if error_category:
+            _emit_ui_event({
+                "type": "provider_error",
+                "agent": from_agent,
+                "provider": from_provider,
+                "model": from_model,
+                "status_code": status_code,
+                "category": error_category,
+                "reason": reason,
+            })
+        next_ag = _find_next_eligible_agent(
+            agents,
+            idx,
+            attempted_names | {from_agent},
+            exhausted_provider_pools,
+            circuit_store if enable_circuit_breaker else None,
+        )
+        if next_ag is None:
+            provider_streaming.Step("failover", "No other agent is available", reason).finish("error")
+            return
+        next_provider, next_model_id, _ = get_agent_route_identity(next_ag)
+        next_label = str(next_ag.get("label", next_ag.get("name", "")))
+        _emit_ui_event({
+            "type": "failover_event",
+            "from_agent": from_agent,
+            "from_provider": from_provider,
+            "from_model": from_model,
+            "to_agent": str(next_ag.get("name", "")),
+            "to_provider": next_provider,
+            "to_model": next_model_id,
+            "to_label": next_label,
+            "status_code": status_code,
+            "reason": reason,
+        })
+        failover_step = provider_streaming.Step("failover", f"Switching to {next_label}", reason)
+
     agent_idx = 0
     syntax_repair_attempts = 0
     pending_syntax_self_heal = False
@@ -6112,6 +6182,15 @@ def run(args: argparse.Namespace) -> int:
                     except (ValueError, OSError):
                         external_destination = Path(explicit_candidate)
             def _attach_callbacks_and_run(active_client: ACPProcess) -> dict[str, Any]:
+                nonlocal failover_step
+                if failover_step is not None:
+                    failover_step.finish()
+                    failover_step = None
+                route_step = provider_streaming.Step(
+                    "route", f"Starting {agent.get('label', name)}", f"{provider}/{model_id}"
+                )
+                active_client.ui_agent = name
+                active_client.ui_label = str(agent.get("label", name))
                 if UI_MODE:
                     print(json.dumps({
                         "type": "agent_progress",
@@ -6145,6 +6224,7 @@ def run(args: argparse.Namespace) -> int:
 
                 def mark_process_started() -> None:
                     attempt["agent_process_started"] = True
+                    route_step.finish()
                     state["active_agent_started_at"] = now_iso()
                     state["status"] = "running"
                     save_state(state)
@@ -6165,7 +6245,36 @@ def run(args: argparse.Namespace) -> int:
                     provider,
                     model_id,
                 )
-                return active_client.run_task(prompt)
+                # Bridge agents report their own steps and tokens; for any other CLI, estimate them here.
+                think_step: provider_streaming.Step | None = None
+                live: provider_streaming.CallTelemetry | None = None
+                if UI_MODE and (getattr(active_client, "env", None) or {}).get("ORCHESTRATOR_UI_MODE") != "1":
+                    think_step = provider_streaming.Step("think", "Working on the request", f"{provider}/{model_id}")
+                    live = provider_streaming.CallTelemetry(provider, model_id, [{"content": prompt}])
+                    active_client.on_text = lambda chunk: live.on_delta(chunk, False)
+                try:
+                    run_result = active_client.run_task(prompt)
+                except BaseException as run_exc:
+                    detail = redacted_error(str(run_exc))[:200]
+                    route_step.finish("error", detail)
+                    if think_step is not None and live is not None:
+                        live.finish(failed=True, rejected=True)
+                        think_step.finish("error", detail)
+                    raise
+                finally:
+                    _end_ui_line()
+                route_step.finish()
+                if think_step is not None and live is not None:
+                    got_text = bool(str(run_result.get("text") or "").strip())
+                    metering = run_result.get("metering")
+                    used = _extract_token_usage(run_result.get("usage"), metering)
+                    live.finish(
+                        dict(zip(("prompt_tokens", "completion_tokens", "total_tokens"), used)) if used else None,
+                        failed=not got_text,
+                        rejected=not got_text,
+                    )
+                    think_step.finish("done" if got_text else "error")
+                return run_result
 
             agent_timeout = int(agent.get("timeout_seconds", 900))
             env_timeout = os.environ.get("ORCHESTRATOR_AGENT_TIMEOUT", "").strip()
@@ -6193,6 +6302,8 @@ def run(args: argparse.Namespace) -> int:
                     ]
                     if auto_approve:
                         ollama_cmd.append("--auto-approve")
+                    if read_only:
+                        ollama_cmd.append("--read-only")
                     if external_destination:
                         ollama_cmd.extend(["--explicit-destination", str(external_destination)])
                     ollama_env = {
@@ -6208,6 +6319,8 @@ def run(args: argparse.Namespace) -> int:
                     }
                     if auto_approve:
                         ollama_env["ORCHESTRATOR_AUTO_APPROVE"] = "1"
+                    if UI_MODE:
+                        ollama_env["ORCHESTRATOR_UI_MODE"] = "1"
                     client = ACPProcess(
                         ollama_cmd,
                         project,
@@ -6218,6 +6331,7 @@ def run(args: argparse.Namespace) -> int:
                         explicit_destination=external_destination,
                         require_permission_callback=True,
                         auto_approve=auto_approve,
+                        read_only=read_only,
                     )
                     result = _attach_callbacks_and_run(client)
                 else:
@@ -6227,7 +6341,7 @@ def run(args: argparse.Namespace) -> int:
                     bridge_script = APP_DIR / "acp_provider_bridge.py"
                     bridge_provider = (canonical.policy_provider or canonical.provider or "").strip().lower()
                     direct_bridge_in_proxy = (
-                        (os.environ.get("ORCHESTRATOR_PROXY_MODE") == "1" or auto_approve)
+                        (os.environ.get("ORCHESTRATOR_PROXY_MODE") == "1" or auto_approve or read_only)
                         and bridge_provider in {"openrouter", "groq", "gemini", "nvidia", "cloudflare", "zai", "cohere"}
                         and bridge_script.is_file()
                         and not is_evaluation_run
@@ -6280,6 +6394,7 @@ def run(args: argparse.Namespace) -> int:
                                 absolute_deadline=eval_absolute_deadline if is_evaluation_run else None,
                                 approved_scratch_workspace=validated_scratch_ws if is_evaluation_run else None,
                                 auto_approve=auto_approve,
+                                read_only=read_only,
                             )
                             cline_result = _attach_callbacks_and_run(client)
                         except (OrchestratorError, OSError, subprocess.SubprocessError, BrokenPipeError, EOFError) as exc:
@@ -6319,6 +6434,8 @@ def run(args: argparse.Namespace) -> int:
                         ]
                         if auto_approve:
                             bridge_cmd.append("--auto-approve")
+                        if read_only:
+                            bridge_cmd.append("--read-only")
                         if external_destination:
                             bridge_cmd.extend(["--explicit-destination", str(external_destination)])
                         bridge_env = {
@@ -6348,6 +6465,8 @@ def run(args: argparse.Namespace) -> int:
                                 bridge_env[env_k] = str(val_k).replace("\r", "").strip().strip('"').strip("'").strip()
                         if auto_approve:
                             bridge_env["ORCHESTRATOR_AUTO_APPROVE"] = "1"
+                        if UI_MODE:
+                            bridge_env["ORCHESTRATOR_UI_MODE"] = "1"
                         client = ACPProcess(
                             bridge_cmd,
                             project,
@@ -6358,6 +6477,7 @@ def run(args: argparse.Namespace) -> int:
                             explicit_destination=external_destination,
                             require_permission_callback=True,
                             auto_approve=auto_approve,
+                            read_only=read_only,
                         )
                         result = _attach_callbacks_and_run(client)
                     elif cline_primary_err is not None:
@@ -6372,6 +6492,7 @@ def run(args: argparse.Namespace) -> int:
                     timeout=agent_timeout,
                     explicit_destination=external_destination,
                     auto_approve=auto_approve,
+                    read_only=read_only,
                 )
                 result = _attach_callbacks_and_run(client)
             if result.get("model_request_sent") and active_editor_buffer_included:
@@ -6406,19 +6527,6 @@ def run(args: argparse.Namespace) -> int:
             attempt["status_code"] = result.get("status_code")
             attempt["retry_after"] = result.get("retry_after")
             attempt["provider_usage_metadata"] = result.get("metering", [])
-            if UI_MODE:
-                tok = _extract_token_usage(result.get("usage"), result.get("metering"))
-                if tok is not None:
-                    p_tok, c_tok, t_tok = tok
-                    _emit_ui_event({
-                        "type": "token_usage",
-                        "agent": name,
-                        "provider": provider,
-                        "model": model_id,
-                        "prompt_tokens": p_tok,
-                        "completion_tokens": c_tok,
-                        "total_tokens": t_tok,
-                    })
             attempt["protocol_events"] = result.get("protocol_events") or []
             existing_perms = list(attempt.get("permission_events", []))
             for p in (result.get("permission_events") or []):
@@ -6804,40 +6912,15 @@ def run(args: argparse.Namespace) -> int:
                         attempt.get("error_summary"),
                         str(classification_error or outcome),
                     )
-                    if (
+                    has_error = (
                         outcome in {"provider_failure", "failed"}
                         or attempt.get("status_code")
                         or attempt.get("error_summary")
-                    ):
-                        _emit_ui_event({
-                            "type": "provider_error",
-                            "agent": name,
-                            "provider": provider,
-                            "model": model_id,
-                            "status_code": attempt.get("status_code"),
-                            "category": attempt.get("error_category") or outcome,
-                            "reason": concise_reason,
-                        })
-                    next_ag = _find_next_eligible_agent(
-                        agents,
-                        current_idx,
-                        attempted_names | {name},
-                        exhausted_provider_pools,
                     )
-                    if next_ag is not None:
-                        next_provider, next_model_id, _ = get_agent_route_identity(next_ag)
-                        _emit_ui_event({
-                            "type": "failover_event",
-                            "from_agent": name,
-                            "from_provider": provider,
-                            "from_model": model_id,
-                            "to_agent": str(next_ag.get("name", "")),
-                            "to_provider": next_provider,
-                            "to_model": next_model_id,
-                            "to_label": str(next_ag.get("label", next_ag.get("name", ""))),
-                            "status_code": attempt.get("status_code"),
-                            "reason": concise_reason,
-                        })
+                    emit_handoff(
+                        current_idx, name, provider, model_id, concise_reason, attempt.get("status_code"),
+                        (attempt.get("error_category") or outcome) if has_error else None,
+                    )
                 record_event(
                     state,
                     "agent_handoff_started",
@@ -7068,35 +7151,7 @@ def run(args: argparse.Namespace) -> int:
                             "summary": f"⚡ `{name}` handed off — switching to next agent in cascade..."
                         }, ensure_ascii=False), flush=True)
                         exc_reason = _format_concise_provider_reason(None, "exception", attempt.get("error") or str(exc))
-                        _emit_ui_event({
-                            "type": "provider_error",
-                            "agent": name,
-                            "provider": provider,
-                            "model": model_id,
-                            "status_code": None,
-                            "category": "exception",
-                            "reason": exc_reason,
-                        })
-                        next_ag = _find_next_eligible_agent(
-                            agents,
-                            current_idx,
-                            attempted_names | {name},
-                            exhausted_provider_pools,
-                        )
-                        if next_ag is not None:
-                            next_provider, next_model_id, _ = get_agent_route_identity(next_ag)
-                            _emit_ui_event({
-                                "type": "failover_event",
-                                "from_agent": name,
-                                "from_provider": provider,
-                                "from_model": model_id,
-                                "to_agent": str(next_ag.get("name", "")),
-                                "to_provider": next_provider,
-                                "to_model": next_model_id,
-                                "to_label": str(next_ag.get("label", next_ag.get("name", ""))),
-                                "status_code": None,
-                                "reason": exc_reason,
-                            })
+                        emit_handoff(current_idx, name, provider, model_id, exc_reason, None, "exception")
                     continue
                 attempt["outcome"] = "needs_user"
                 attempt["error"] = redacted_error(
@@ -7129,6 +7184,10 @@ def run(args: argparse.Namespace) -> int:
                     save_state(state)
                     handoff_note = build_handoff_briefing(
                         name, "agent required authentication; continuing cascade to next eligible agent"
+                    )
+                    emit_handoff(
+                        current_idx, name, provider, model_id,
+                        "Agent requires sign-in", None, "authentication_required",
                     )
                     continue
                 attempt["outcome"] = "needs_user"
@@ -7195,39 +7254,14 @@ def run(args: argparse.Namespace) -> int:
                     "summary": f"⚡ `{name}` handed off — switching to next agent in cascade..."
                 }, ensure_ascii=False), flush=True)
                 exc_reason = _format_concise_provider_reason(None, "exception", attempt.get("error") or str(exc))
-                _emit_ui_event({
-                    "type": "provider_error",
-                    "agent": name,
-                    "provider": provider,
-                    "model": model_id,
-                    "status_code": None,
-                    "category": "exception",
-                    "reason": exc_reason,
-                })
-                next_ag = _find_next_eligible_agent(
-                    agents,
-                    current_idx,
-                    attempted_names | {name},
-                    exhausted_provider_pools,
-                )
-                if next_ag is not None:
-                    next_provider, next_model_id, _ = get_agent_route_identity(next_ag)
-                    _emit_ui_event({
-                        "type": "failover_event",
-                        "from_agent": name,
-                        "from_provider": provider,
-                        "from_model": model_id,
-                        "to_agent": str(next_ag.get("name", "")),
-                        "to_provider": next_provider,
-                        "to_model": next_model_id,
-                        "to_label": str(next_ag.get("label", next_ag.get("name", ""))),
-                        "status_code": None,
-                        "reason": exc_reason,
-                    })
+                emit_handoff(current_idx, name, provider, model_id, exc_reason, None, "exception")
             else:
                 print(f"\nAgent {name} failed: {attempt['error']}\nSaving state and attempting next eligible agent.")
             continue
         # HANDOFF, provider failures and empty output continue to the next agent.
+
+    if failover_step is not None:
+        failover_step.finish("error", "No other agent could be started")
 
     state["status"] = "all_agents_failed_or_handed_off"
     save_state(state)
@@ -7267,6 +7301,24 @@ def run(args: argparse.Namespace) -> int:
         return 2
     if not UI_MODE:
         print("\nNo ACP coding agent completed the task. Trying the local Ollama text-only fallback for a recovery plan.")
+    if chat_mode == "ask":
+        # Every cloud and local agent failed: answer from local Ollama rather than return nothing.
+        try:
+            answer = run_local_chat_only(
+                task, cfg, conversation_history=conversation_history, context_block=context_block
+            )
+        except OrchestratorError as exc:
+            if not UI_MODE:
+                print(f"Local chat fallback failed: {exc}")
+        else:
+            print(answer)
+            print("ORCHESTRATOR_STATUS: COMPLETE")
+            state["attempts"].append({"agent": "ollama", "outcome": "complete", "response": redacted_error(answer)})
+            state["status"] = "completed"
+            state["final_response"] = redacted_error(answer)
+            state["completed_at"] = now_iso()
+            save_state(state)
+            return 0
     fallback = run_ollama_fallback(task, state, {**cfg, "project_path": str(project)})
     state["attempts"].append(fallback)
     state["status"] = "needs_user" if fallback.get("outcome") == "needs_user" else "all_agents_failed"
