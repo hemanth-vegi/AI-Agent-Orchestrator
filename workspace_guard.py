@@ -248,6 +248,17 @@ def _collect_paths(value: Any, key: str = "") -> list[tuple[str, str]]:
     return results
 
 
+def _path_readings(raw_path: str) -> tuple[str, ...]:
+    """The path as written and, on POSIX, also with backslashes as separators.
+
+    Models send Windows-style paths on every system. POSIX reads `..\\outside.txt` as a plain file name, which
+    would hide the escape. The written form is still checked, because a link may really have a backslash in its name.
+    """
+    if os.sep == "\\":
+        return (raw_path,)
+    return tuple(dict.fromkeys((raw_path, raw_path.replace("\\", "/"))))
+
+
 def inspect_tool_paths(
     raw_input: Any,
     workspace: Path,
@@ -268,7 +279,7 @@ def inspect_tool_paths(
         return False, "SECURITY FAULT: Authorized workspace is not an allowed directory.", []
     allowed_external = explicit_destination.resolve(strict=False) if explicit_destination else None
     observed: list[str] = []
-    for _, raw_path in _collect_paths(raw_input):
+    for raw_path in (reading for _, raw in _collect_paths(raw_input) for reading in _path_readings(raw)):
         candidate = normalized_path(raw_path, root)
         if candidate is None:
             if raw_path.lower().startswith(("http://", "https://", "mailto:", "terminal:")):

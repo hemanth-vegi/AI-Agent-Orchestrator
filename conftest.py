@@ -9,6 +9,7 @@ import pytest
 import acp_provider_bridge
 import cooldown_manager
 import orchestrator
+import orchestrator_proxy
 import orchestrator_runtime
 import provider_streaming
 
@@ -21,6 +22,7 @@ def isolated_live_state(tmp_path_factory, monkeypatch):
     store = orchestrator_runtime.CircuitBreakerStore(root / "circuit_breakers.json")
     monkeypatch.setattr(cooldown_manager, "_store", store)
     monkeypatch.setattr(acp_provider_bridge, "_CIRCUIT_STORE", store)
+    monkeypatch.setattr(orchestrator_proxy, "_CIRCUIT_STORE", store)
     monkeypatch.setattr(orchestrator, "STATE_DIR", root)
     monkeypatch.setattr(orchestrator, "LOG_DIR", root / "logs")
     acp_provider_bridge._STREAM_LADDER_START.clear()

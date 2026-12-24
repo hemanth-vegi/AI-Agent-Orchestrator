@@ -345,7 +345,7 @@ def test_proxy_conversation_history_and_relay_no_double_injection():
     assert relay_msgs[-1]["content"] == partial
 
 
-def test_config_copilot_disabled_deprecated_models_removed_and_single_store():
+def test_config_copilot_disabled_deprecated_models_removed_and_single_store(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parent.parent
     cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
     copilot = next(a for a in cfg["agents"] if a["name"] == "copilot")
@@ -379,12 +379,16 @@ def test_config_copilot_disabled_deprecated_models_removed_and_single_store():
         assert decision.eligible is True
     assert "qwen/qwen3.8-27b" not in groq_models
 
-    # Single persistent cooldown store: logs/cooldown_state.json is never created.
-    legacy_file = root / "logs" / "cooldown_state.json"
-    if legacy_file.exists():
-        legacy_file.unlink()
-    cooldown_manager.reset_all()
+    # Single persistent cooldown store. Production keeps it in state/, and conftest.py moves it to a temp folder,
+    # so this must not depend on a state/ folder in the checkout.
+    live_file = root / "state" / "circuit_breakers.json"
+    assert cooldown_manager.STATE_FILE == orchestrator_runtime.DEFAULT_CIRCUIT_BREAKERS_PATH == live_file
+    fresh_file = tmp_path / "clean-checkout" / "state" / "circuit_breakers.json"
+    monkeypatch.setattr(cooldown_manager, "_store", orchestrator_runtime.CircuitBreakerStore(fresh_file))
     cooldown_manager.record_failure("test-single-store", "groq", "HTTP 429 rate limit")
-    assert (root / "state" / "circuit_breakers.json").exists()
-    assert not legacy_file.exists()
-    cooldown_manager.reset_all()
+    assert "test-single-store" in fresh_file.read_text(encoding="utf-8")  # the missing folder was created
+    assert cooldown_manager.is_in_cooldown("test-single-store", "groq")[0]
+    assert [p for p in (tmp_path / "clean-checkout").rglob("*") if p.is_file()] == [fresh_file]
+    # The running app may update its own files meanwhile, so look for this test's entry and not at their dates.
+    for real_file in (live_file, root / "logs" / "cooldown_state.json"):
+        assert not real_file.exists() or "test-single-store" not in real_file.read_text(encoding="utf-8")

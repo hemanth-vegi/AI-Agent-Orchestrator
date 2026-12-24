@@ -9,6 +9,7 @@ Verifies:
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import pytest
 
@@ -36,10 +37,27 @@ def test_directory_traversal_outside_is_blocked(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
 
-    for escape in ["..\\outside.txt", "../outside.txt", "src/../../outside.txt"]:
+    for escape in [
+        "..\\outside.txt", "../outside.txt", "src/../../outside.txt", "src\\..\\..\\outside.txt", "src/..\\../outside.txt",
+    ]:
         ok, reason, _ = inspect_tool_paths({"path": escape}, workspace)
         assert not ok
         assert "outside" in reason.lower() or reason == OUTSIDE_WORKSPACE_ERROR
+
+
+def test_windows_style_paths_inside_the_workspace_are_allowed(tmp_path):
+    workspace = tmp_path / "workspace"
+    (workspace / "src").mkdir(parents=True)
+    for inside in ["src\\main.py", "src\\..\\main.py", "src/main.py"]:
+        assert inspect_tool_paths({"path": inside}, workspace)[0], inside
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a backslash")
+def test_link_with_a_backslash_in_its_name_cannot_escape(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "a\\b").symlink_to(tmp_path / "outside.txt")
+    assert not inspect_tool_paths({"path": "a\\b"}, workspace)[0]
 
 
 def test_external_destination_requires_exact_path(tmp_path):
