@@ -376,6 +376,7 @@ class Step:
     def __init__(self, kind: str, label: str, detail: str = ""):
         self.id = f"step-{os.getpid()}-{next(_step_ids)}"
         self.kind, self.label, self.detail = kind, label, detail
+        self.output = ""  # shown under the step when it is expanded
         self._started = _clock()
         self._open = True
         self._emit("running")
@@ -385,6 +386,7 @@ class Step:
             "type": "agent_step", "id": self.id, "kind": self.kind, "label": self.label,
             "detail": self.detail, "status": status,
             "elapsed_ms": 0 if status == "running" else int((_clock() - self._started) * 1000),
+            **({"output": self.output} if self.output else {}),
         })
 
     def finish(self, status: str = "done", detail: Optional[str] = None) -> None:

@@ -84,6 +84,7 @@ function createSandbox(agentModes: Array<{ name: string; mode: string }>) {
     "target_resolver.py",
     "agent_health.py",
     "provider_streaming.py",
+    "project_tests.py",
   ]) {
     copyFileSync(path.join(repositoryRoot, file), path.join(app, file));
   }

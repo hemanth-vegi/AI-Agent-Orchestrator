@@ -3839,7 +3839,7 @@ class ACPBridgeServer:
 
         checks = ["Not finished: " + problem for problem in unresolved.values()]
         if syntax_checked and not unresolved:
-            checks.append("Python syntax check passed: " + ", ".join(syntax_checked) + ". Tests were not run.")
+            checks.append("Python syntax check passed: " + ", ".join(syntax_checked) + ".")
         if checks:
             self.send_update("\n\n" + "\n".join(checks))
             final_output += "\n\n" + "\n".join(checks)

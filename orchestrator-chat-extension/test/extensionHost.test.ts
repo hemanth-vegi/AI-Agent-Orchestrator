@@ -52,6 +52,9 @@ project = os.path.join(os.path.dirname(here), "project")
 files = [os.path.join(project, "app.py"), os.path.join(project, "new.py")]
 emit(type="stage_file", path=files[0], content="x = 2\n")
 emit(type="stage_file", path=files[1], content="y = 1\n")
+emit(type="agent_step", id="v1", kind="verify", label="Running the project's tests", detail="pytest", status="running")
+emit(type="agent_step", id="v1", kind="verify", label="Tests failed", detail="1 failed", status="error", output="E   assert 6 == 5")
+emit(type="agent_step", id="v2", kind="verify", label="No test suite found", detail="", status="warning")
 emit(type="files_changed", files=[{"path": files[0], "status": "modified"}, {"path": files[1], "status": "created"},
      {"path": os.path.join(project, "untouched.py"), "status": "added"}])
 print("Hello world, all done.", flush=True)
@@ -184,6 +187,11 @@ test("extension forwards live events, restores exact totals, and accepts or reve
     const drafts = last("activityStep").steps.map((item: any) => item.outputPreview ?? "").join("|");
     assert.match(drafts, /HALF A DRAFT/);
     assert.match(drafts, /FIRST WORKING STEP/);
+    const testRuns = last("activityStep").steps.filter((item: any) => /^v\d$/.test(item.id));
+    assert.deepEqual(testRuns.map((item: any) => [item.label, item.status, item.outputPreview]), [
+      ["Tests failed", "error", "E   assert 6 == 5"],
+      ["No test suite found", "warning", undefined],
+    ]);
     // 1000 estimated for the request that failed, plus the exact count of the one that answered.
     assert.deepEqual(end.turn.tokens, { input: 2400, output: 410, total: 2810, estimated: true });
     assert.deepEqual(end.filesChanged.map((item: any) => [path.basename(item.path), item.status, item.review]), [

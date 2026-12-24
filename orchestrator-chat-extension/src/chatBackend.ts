@@ -1441,7 +1441,7 @@ export async function runOrchestratorTask(
         outsideWorkspace: outside,
         command: extra.command ? redactSecrets(extra.command) : undefined,
         exitCode: extra.exitCode,
-        outputPreview: extra.outputPreview ? redactSecrets(extra.outputPreview).slice(0, 1200) : undefined,
+        outputPreview: extra.outputPreview ? redactSecrets(extra.outputPreview).slice(0, 4000) : undefined,
         status: extra.status ?? "done",
         elapsedMs: extra.elapsedMs,
         timestamp: extra.timestamp ?? new Date().toISOString(),
@@ -1722,10 +1722,11 @@ export async function runOrchestratorTask(
                 kind: String(parsed.kind || ""),
                 label: String(parsed.label || parsed.kind || ""),
                 detail: String(parsed.detail || ""),
-                status: parsed.status === "running" || parsed.status === "error" ? parsed.status : "done",
+                status: ["running", "error", "warning"].includes(parsed.status) ? parsed.status : "done",
               });
               emitActivity(step.kind, step.label, {
                 ...step,
+                outputPreview: typeof parsed.output === "string" && parsed.output ? parsed.output : undefined,
                 id: String(parsed.id || ""),
                 elapsedMs: typeof parsed.elapsed_ms === "number" ? parsed.elapsed_ms : undefined,
               });

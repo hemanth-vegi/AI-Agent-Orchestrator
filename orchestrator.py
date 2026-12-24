@@ -81,6 +81,7 @@ try:
 except ImportError:
     target_resolver = None
 
+import project_tests
 import provider_streaming
 
 try:
@@ -166,6 +167,9 @@ class ACPTimeoutError(OrchestratorError):
 # A provider gets this long for its whole tool loop. The bridge stops itself a little earlier, so it
 # can still report what it read and wrote; the ACP limit only catches a bridge that no longer answers.
 BRIDGE_PROMPT_SECONDS = 180
+# Once tests have failed, no new attempt to fix them starts after this long.
+TEST_FIX_SECONDS = 240
+FAILING_TESTS_TEXT = "Not finished: the edits are kept for your review, but the project's tests still fail."
 LOCAL_PROMPT_SECONDS = 300
 PROMPT_REPORT_MARGIN_SECONDS = 10
 CANCEL_DRAIN_SECONDS = 3.0
@@ -943,6 +947,37 @@ def build_syntax_repair_handoff_note(agent_name: str, failures: list[dict[str, A
         "======================================================================",
     ])
     return "\n".join(lines)
+
+
+def post_edit_test_settings(cfg: dict[str, Any]) -> tuple[bool, float]:
+    """Whether to run the project's tests after an edit, and how long one run may take."""
+    settings = cfg.get("post_edit_tests")
+    settings = settings if isinstance(settings, dict) else {}
+    switch = os.environ.get("ORCHESTRATOR_POST_EDIT_TESTS", "").strip()
+    enabled = switch != "0" if switch else settings.get("enabled", True) is not False
+    try:
+        timeout = float(settings.get("timeout_seconds") or project_tests.TIMEOUT_SECONDS)
+    except (TypeError, ValueError):
+        timeout = project_tests.TIMEOUT_SECONDS
+    return enabled, max(5.0, min(timeout, 300.0))
+
+
+def approve_test_run(command: str, auto_approve: bool) -> bool:
+    """Auto-Approve Safe runs the tests; Ask Before Edits asks once. Nobody to ask means no."""
+    if auto_approve:
+        return True
+    question = f"Run the project's tests in a temporary copy: {command}"
+    try:
+        if UI_MODE:
+            _emit_ui_event({"type": "ui_prompt", "command": question})
+            answer = input()
+        elif sys.stdin is not None and sys.stdin.isatty():
+            answer = input(question + " [y/N]: ")
+        else:
+            return False
+    except EOFError:
+        return False
+    return answer.strip().lower() in {"y", "yes", "1", "approve"}
 
 
 def redacted_error(text: str) -> str:
@@ -4168,6 +4203,7 @@ def build_handoff_checkpoint(
         "last_failure_reason": redacted_error(str(last_failure_reason or previous_outcome))[:360],
         "previous_agent": str(previous_agent),
         "previous_outcome": str(previous_outcome),
+        "failing_tests": str(prior.get("failing_tests") or ""),
         "updated_at": now_iso(),
     }
 
@@ -4197,6 +4233,8 @@ def format_handoff_checkpoint_for_prompt(checkpoint: dict[str, Any]) -> str:
         lines.append("Files Already Read:")
         lines.extend(f"  - {p}" for p in already_read)
     lines.append(f"Remaining Work: {checkpoint.get('remaining_work', '')}")
+    if checkpoint.get("failing_tests"):
+        lines.extend(["[TESTS MUST PASS]", str(checkpoint["failing_tests"])])
     lines.extend([
         "INSTRUCTIONS:",
         "1. Inspect modified/staged files above; do NOT rewrite completed work from scratch.",
@@ -5777,6 +5815,11 @@ def run(args: argparse.Namespace) -> int:
         os.environ["ORCHESTRATOR_AUTO_APPROVE"] = "1"
 
     UI_MODE = bool(getattr(args, "ui_mode", False) or payload.get("uiMode", False))
+    if UI_MODE:
+        # The extension reads UTF-8, but Windows gives a pipe the local code page, which cannot print emoji.
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
     chat_mode = str(payload.get("chatMode") or getattr(args, "chat_mode", "agent") or "agent").strip().lower()
     execution_mode = str(payload.get("executionMode") or getattr(args, "execution_mode", "interactive") or "interactive").strip().lower()
     optimize_tier = str(payload.get("optimizeTier") or getattr(args, "optimize_tier", "standard") or "standard").strip().lower()
@@ -6260,6 +6303,51 @@ def run(args: argparse.Namespace) -> int:
         })
         failover_step = provider_streaming.Step("failover", f"Switching to {next_label}", reason)
 
+    test_step: provider_streaming.Step | None = None
+
+    def start_test_step(command: str) -> None:
+        nonlocal test_step
+        test_step = provider_streaming.Step("verify", "Running the project's tests", command)
+
+    def finish_test_step(result: project_tests.TestResult) -> None:
+        nonlocal test_step
+        step = test_step or provider_streaming.Step("verify", "Checking for project tests")
+        test_step = None
+        step.label, status = {
+            "passed": ("Tests passed", "done"),
+            "failed": ("Tests failed", "error"),
+            "already_failing": ("Tests were already failing", "warning"),
+            "timeout": ("Tests did not finish", "warning"),
+            "none": ("No test suite found", "warning"),
+        }.get(result.status, ("Tests not run", "warning"))
+        step.output = redacted_error(result.output)
+        step.finish(status, " · ".join(part for part in (result.summary, result.command) if part))
+
+    def tell_test_result(text: str) -> None:
+        if UI_MODE:
+            _print_agent_text(f"\n\n{text}\n")
+        else:
+            print(f"\n{text}")
+
+    tests_enabled, test_timeout = post_edit_test_settings(cfg)
+    tests_enabled = tests_enabled and not read_only and not is_evaluation_run
+    edit_tests = project_tests.PostEditCheck(
+        project,
+        str(state.get("original_task") or task),
+        approve=lambda command: approve_test_run(
+            command, bool(auto_approve or GLOBAL_AUTO_APPROVE or os.environ.get("ORCHESTRATOR_AUTO_APPROVE") == "1")
+        ),
+        on_start=start_test_step,
+        # In review mode the files on disk are the originals, so there is nothing to save.
+        originals=project_tests.snapshot_texts(Path(os.path.realpath(project)))
+        if tests_enabled
+        and resolution_source != "explicit_destination"
+        and os.environ.get("ORCHESTRATOR_STAGED_REVIEW") != "1"
+        else None,
+        search=resolution_source != "explicit_destination",
+        timeout=test_timeout,
+    )
+
     agent_idx = 0
     syntax_repair_attempts = 0
     pending_syntax_self_heal = False
@@ -6267,6 +6355,8 @@ def run(args: argparse.Namespace) -> int:
     staged_contents: dict[str, str] = {}
     state.pop("terminal_failure", None)
     while agent_idx < len(agents):
+        if edit_tests.failed_at is not None and time.monotonic() - edit_tests.failed_at > TEST_FIX_SECONDS:
+            break
         current_idx = agent_idx
         agent = agents[current_idx]
         agent_idx += 1
@@ -7157,6 +7247,87 @@ def run(args: argparse.Namespace) -> int:
                     file_verification["syntax_valid"] = True
                     file_verification["syntax_error"] = ""
 
+            # The agent says it is done, so let the project's own tests judge the edits.
+            test_result = None
+            if outcome == "complete" and tests_enabled:
+                hashes_now = compute_workspace_file_hashes(project)
+                test_result = edit_tests.check(
+                    staged_contents,
+                    [p for p in {**pre_run_hashes, **hashes_now} if pre_run_hashes.get(p) != hashes_now.get(p)],
+                )
+            if test_result is not None:
+                finish_test_step(test_result)
+                test_text = redacted_error(project_tests.describe(test_result))
+                attempt["post_edit_tests"] = {
+                    "status": test_result.status,
+                    "command": test_result.command,
+                    "summary": test_result.summary,
+                    "failures": test_result.failures[:20],
+                    "seconds": round(test_result.seconds, 1),
+                }
+                if edit_tests.failing:
+                    note = redacted_error(edit_tests.repair_note())
+                    if edit_tests.repairs < 1:
+                        edit_tests.repairs += 1
+                        attempt["outcome"] = "handoff"
+                        attempt["error"] = f"{test_text.splitlines()[0]} Starting one repair attempt."
+                        attempt["finished_at"] = now_iso()
+                        attempt["post_task_git_snapshot"] = git_snapshot(project)
+                        state["attempts"].append(attempt)
+                        state["handoff_checkpoint"] = {
+                            **build_handoff_checkpoint(
+                                goal=str(state.get("original_task") or task),
+                                previous_agent=name,
+                                previous_outcome="tests failed",
+                                last_failure_reason=test_text.splitlines()[0],
+                                response=response,
+                                staged_files=staged_files,
+                                baseline_ws=attempt_baseline_workspace,
+                                post_ws=post_attempt_workspace,
+                                prior_checkpoint=state.get("handoff_checkpoint"),
+                                target_file=target_file,
+                                change_desc=change_desc,
+                                files_read=attempt.get("files_read"),
+                            ),
+                            "failing_tests": note,
+                        }
+                        record_event(
+                            state, "post_edit_tests_failed_repair", agent_name=name, provider=provider,
+                            model_id=model_id, sanitized_reason=attempt["error"],
+                        )
+                        for key in (
+                            "active_agent", "active_agent_label", "active_attempt_number", "active_agent_started_at",
+                            "active_agent_provider", "active_agent_model_id",
+                        ):
+                            state.pop(key, None)
+                        save_state(state)
+                        _emit_ui_event({"type": "answer_reset"})
+                        if not UI_MODE:
+                            print(f"\n{test_text}\nGiving {name} one repair attempt.")
+                        agent_idx = current_idx
+                        pending_syntax_self_heal = True
+                        continue
+                    state["handoff_checkpoint"] = {**(state.get("handoff_checkpoint") or {}), "failing_tests": note}
+                    next_agent = _find_next_eligible_agent(
+                        agents, current_idx, attempted_names | {name}, exhausted_provider_pools,
+                        circuit_store if enable_circuit_breaker else None, skip_reason,
+                    ) if cross_agent_fallback_permitted and edit_tests.handoffs < 1 else None
+                    if next_agent is not None:
+                        edit_tests.handoffs += 1
+                        outcome = "handoff"
+                        attempt["error_category"] = "tests_failed"
+                        attempt["error_summary"] = classification_error = (
+                            f"Tests still fail after one repair attempt ({test_result.summary})"
+                        )
+                    else:
+                        outcome = "needs_user"
+                        classification_error = f"Tests still fail ({test_result.summary}); stopped for user review."
+                        test_text = f"{FAILING_TESTS_TEXT} {test_text}"
+                    attempt["outcome"], attempt["error"] = outcome, classification_error
+                if outcome != "handoff":
+                    tell_test_result(test_text)
+                    attempt["response"] = f"{attempt['response']}\n\n{test_text}".strip()
+
             # Record provider diagnostics, pool exhaustion, and CircuitBreakerStore
             # BEFORE overwriting outcome = "handoff" when partial workspace edits exist.
             circuit_recorded = False
@@ -7593,6 +7764,17 @@ def run(args: argparse.Namespace) -> int:
 
     if failover_step is not None:
         failover_step.finish("error", "No other agent could be started")
+
+    if edit_tests.failing:
+        # The edits exist and are known to break tests. A text-only recovery plan would not help with that.
+        test_text = f"{FAILING_TESTS_TEXT} {redacted_error(project_tests.describe(edit_tests.last))}"
+        tell_test_result(test_text)
+        state["status"] = "needs_user"
+        state["final_response"] = test_text
+        save_state(state)
+        if UI_MODE:
+            print(json.dumps({"type": "files_changed", "files": extract_changed_files(project, target_ctx)}), flush=True)
+        return 2
 
     state["status"] = "all_agents_failed_or_handed_off"
     save_state(state)

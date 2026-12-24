@@ -83,6 +83,15 @@ flowchart TD
 ### 🖥️ 6. Offline Local Model Immunity
 - Local Ollama models (`qwen2.5-coder-backup:3b`, `vega:latest`, `qwen2.5:3b`) are permanently immune from quota cooldowns, ensuring a 100% reliable local fallback when internet access is lost.
 
+### 🧪 7. Post-Edit Test Runs (`project_tests.py`)
+After an agent edits code, the project's own tests run in a temporary copy that includes the edits still waiting for
+review. Your files are not changed.
+- **Command:** `.venv\Scripts\python.exe -m pytest` when that environment has pytest, otherwise `pytest`; `npm test` for Node projects.
+- **Permission:** runs on its own under Auto-Approve Safe and asks once under Ask Before Edits.
+- **On failure:** the last 40 lines go back to the same model for one repair attempt, then to one other agent, and then the failure is shown to you. Tests that already failed before the edit are not blamed on it, unless they run the code that was edited.
+- **Left out of the copy:** `.env` files. Variables that look like keys or tokens are removed from the test environment.
+- **Settings:** `post_edit_tests.enabled` and `post_edit_tests.timeout_seconds` (45) in `config.json`, or `ORCHESTRATOR_POST_EDIT_TESTS=0`.
+
 ---
 
 ## 🚀 Quickstart Guide

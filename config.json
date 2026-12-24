@@ -356,6 +356,10 @@
     "continue_after_user_denial": false,
     "project_mutation_requires_confirmation": true
   },
+  "post_edit_tests": {
+    "enabled": true,
+    "timeout_seconds": 45
+  },
   "relay_settings": {
     "enable_midstream_relay": true,
     "enable_circuit_breaker": true,
