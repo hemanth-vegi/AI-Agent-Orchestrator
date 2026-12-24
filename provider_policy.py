@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import os
 import json
+import shutil
+import subprocess
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -397,6 +400,55 @@ def _cached_model_metadata(provider: str, model: str, catalog: Mapping[str, Any]
         row for row in models
         if isinstance(row, Mapping) and str(row.get("model", "")).casefold() == model.casefold()
     ), None) if isinstance(models, list) else None
+
+
+def copilot_allowance(state_dir: Path, max_age: float = 600.0) -> dict[str, Any]:
+    """The signed-in account's free Copilot balance, read through `gh`. Reading it uses no credits.
+
+    Returns no evidence, which keeps the route blocked, when the balance cannot be read or when GitHub would bill
+    for use beyond the included allowance.
+    """
+    cache = Path(state_dir) / "copilot_allowance.json"
+    try:
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+        if 0 <= time.time() - float(saved["checked_at"]) < max_age:
+            return dict(saved["allowance"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    gh = shutil.which("gh")
+    if not gh:
+        return {}
+    try:
+        reply = subprocess.run(
+            [gh, "api", "copilot_internal/user"], capture_output=True, text=True, encoding="utf-8", timeout=8,
+            stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        account = json.loads(reply.stdout) if reply.returncode == 0 else {}
+        allowance = _read_copilot_allowance(account)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+        return {}
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"checked_at": time.time(), "allowance": allowance}), encoding="utf-8")
+    except OSError:
+        pass
+    return allowance
+
+
+def _read_copilot_allowance(account: Mapping[str, Any]) -> dict[str, Any]:
+    quotas = account.get("quota_snapshots") or {}
+    if not quotas or any(q.get("overage_permitted") is not False for q in quotas.values()):
+        return {}
+    # Copilot Free has no premium allowance, so only quotas the plan includes count.
+    limited = [
+        q for name, q in quotas.items()
+        if name in {"chat", "premium_interactions"} and not q.get("unlimited") and q.get("entitlement", 0) > 0
+    ]
+    return {
+        "included_allowance_verified": bool(limited),
+        "remaining_included_requests": min((int(q.get("remaining", 0)) for q in limited), default=0),
+        "allowance_resets": str(account.get("quota_reset_date") or ""),
+    }
 
 
 def evaluate_route(

@@ -36,6 +36,7 @@ except ImportError:
 
 import argparse
 import copy
+import functools
 import hashlib
 import json
 import os
@@ -2633,6 +2634,8 @@ class ACPProcess:
     is_evaluation: bool = False
     max_tool_cycles: int | None = None
     tool_cycle_count: int = 0
+    read_only: bool = False
+    review_copy: project_tests.ReviewCopy | None = None  # set while the agent works in a copy
     absolute_deadline: float | None = None
     approved_scratch_workspace: Path | None = None
     require_permission_callback: bool = False
@@ -2966,8 +2969,10 @@ class ACPProcess:
         self.permission_events.append(permission_event)
         # Ask/Plan runs refuse every non-read tool before auto-approval or the user prompt.
         # This is a mode rule, not a user denial, so the agent may still answer.
-        if self.read_only and str(tool_call.get("kind", "")).lower() not in {"read", "search", "think"}:
-            permission_event["decision"] = "blocked_read_only_mode"
+        # In a review copy only file edits are added: a shell command could reach the real files.
+        allowed_kinds = {"read", "search", "think"} | ({"edit"} if self.review_copy and not self.read_only else set())
+        if (self.read_only or self.review_copy) and str(tool_call.get("kind", "")).lower() not in allowed_kinds:
+            permission_event["decision"] = "blocked_read_only_mode" if self.read_only else "blocked_review_mode"
             reject = next(
                 (
                     opt for opt in options
@@ -3009,6 +3014,11 @@ class ACPProcess:
             explicit_destination=approved_destination,
         )
         permission_event["paths"] = observed_paths[:12]
+        if self.review_copy and paths_ok and not (
+            observed_paths and all(workspace_guard.is_within_workspace(p, self.cwd) for p in observed_paths)
+        ) and str(tool_call.get("kind", "")).lower() == "edit":
+            # Desktop and Downloads are allowed elsewhere, but nothing there could be reviewed first.
+            paths_ok, path_error = False, "In review mode edits must name a file inside the workspace."
         if not paths_ok:
             permission_event["decision"] = "blocked_path_boundary"
             self.safety_blocked = True
@@ -3210,6 +3220,7 @@ class ACPProcess:
                     command_text = str(raw_input)
             else:
                 command_text = str(title)
+            command_text = self._real_paths(command_text)
 
             _emit_ui_event({"type": "ui_prompt", "command": command_text})
             try:
@@ -3459,6 +3470,7 @@ class ACPProcess:
                     else:
                         sanitized_chunk = re.sub(r"@@(?:READ|LIST):[^@\r\n]*@@", "", chunk)
                         sanitized_chunk = re.sub(r"(?m)^\s*(?:<<<<<<<|>>>>>>>)\s*END\s*$\r?\n?", "", sanitized_chunk)
+                        sanitized_chunk = self._real_paths(sanitized_chunk)
                         if sanitized_chunk:
                             self.text_chunks.append(sanitized_chunk)
                             if not (UI_MODE and _PROVIDER_ERROR_MARKER_RE.search(sanitized_chunk)):
@@ -3555,6 +3567,19 @@ class ACPProcess:
         if method == "session/prompt":
             self._cancel_and_drain(request_id)
         raise ACPTimeoutError(f"Timed out waiting for ACP method {method} after {getattr(self, 'timeout', 900)}s")
+
+    def _real_paths(self, text: str) -> str:
+        """Show the user's own paths instead of the temporary review copy's."""
+        if self.review_copy is None:
+            return text
+        copy_path, real = str(self.review_copy.path), str(self.review_copy.project)
+        for old, new in (
+            (copy_path.replace("\\", "\\\\"), real.replace("\\", "\\\\")),
+            (copy_path, real),
+            (copy_path.replace("\\", "/"), real.replace("\\", "/")),
+        ):
+            text = text.replace(old, new)
+        return text
 
     def _cancel_and_drain(self, request_id: int) -> None:
         """Cancel the running turn and take in what the agent still reports, before it is closed."""
@@ -3770,6 +3795,58 @@ class ACPProcess:
             }
         finally:
             self.close()
+
+
+# Copilot ends its whole turn when a request is refused, so it is told up front what it may not use.
+COPILOT_REVIEW_ARGS = ("--deny-tool=shell", "--deny-tool=url", "--no-ask-user")
+
+
+class ReviewCopyProcess(ACPProcess):
+    """An ACP agent that writes files itself, run in a copy so that its edits wait for review.
+
+    Used for Copilot in review mode. It has no way to propose an edit without writing it.
+    """
+
+    def __init__(self, *args: Any, staged: dict[str, str], **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._staged_before = dict(staged)
+
+    def run_task(self, task_prompt: str) -> dict[str, Any]:
+        project = self.cwd
+        try:
+            self.review_copy = copy_of = project_tests.ReviewCopy(project, self._staged_before)
+        except (project_tests.CopyError, OSError) as exc:
+            raise OrchestratorError(f"The workspace could not be copied for review: {exc}") from exc
+        try:
+            self.cwd = copy_of.path
+            for real in dict.fromkeys((str(project), str(copy_of.project))):
+                task_prompt = task_prompt.replace(real, str(copy_of.path))
+                task_prompt = task_prompt.replace(real.replace("\\", "/"), copy_of.path.as_posix())
+            task_prompt += (
+                "\n\nREVIEW MODE: This workspace is a temporary copy and the user reviews your edits before they are "
+                "saved. Use your file edit tool with paths inside it. Shell commands are refused. The project's "
+                "tests run automatically after your edit, so do not try to run them. Refer to files by relative path."
+            )
+            try:
+                result = super().run_task(task_prompt)
+            finally:
+                # Also after a timeout, so the next agent can continue from the edits made so far.
+                self._stage_edits(copy_of)
+            result["staged_files"] = list(self.staged_files)
+            return result
+        finally:
+            self.cwd = project
+            copy_of.remove()
+
+    def _stage_edits(self, copy_of: project_tests.ReviewCopy) -> None:
+        for path, content in copy_of.edits().items():
+            if path not in self.staged_files:
+                self.staged_files.append(path)
+            self.staged_contents[path] = content
+            if UI_MODE:
+                _end_ui_line()
+                print(json.dumps({"type": "stage_file", "path": path, "content": content, "tool": "write_to_file"},
+                                 ensure_ascii=False), flush=True)
 
 
 class ClineCLIProcess:
@@ -4832,6 +4909,13 @@ def command_health(cfg: dict[str, Any]) -> int:
     return 0 if all_ok else 1
 
 
+def add_copilot_allowance(agents: list[dict[str, Any]]) -> None:
+    """Give an enabled Copilot route its current free balance, which the zero-cost policy requires."""
+    for agent in agents:
+        if agent.get("name") == "copilot" and agent.get("enabled", True) and "included_allowance_verified" not in agent:
+            agent.update(provider_policy.copilot_allowance(STATE_DIR))
+
+
 def is_zero_cost_agent(
     agent: dict[str, Any],
     config: dict[str, Any] | None = None,
@@ -5869,6 +5953,7 @@ def run(args: argparse.Namespace) -> int:
     if args.self_test:
         return self_test()
 
+    add_copilot_allowance(cfg.get("agents", []))
     is_untitled = False
     requested_agent = str(getattr(args, "agent", "") or "").strip()
     eval_provider = payload.get("evaluate_provider") or getattr(args, "evaluate_provider", None)
@@ -6251,6 +6336,11 @@ def run(args: argparse.Namespace) -> int:
         cand_provider = get_agent_route_identity(candidate)[0].lower()
         if cand_provider in stalled_providers:
             return f"{cand_provider.title()} already stopped without finishing in this run"
+        if cand_provider == "github" and candidate.get("allowance_resets") is not None:
+            # Read again just before use: an earlier turn, or another Copilot app, may have spent it.
+            live = provider_policy.copilot_allowance(STATE_DIR, max_age=60)
+            if not provider_policy.evaluate_route({**candidate, **live}).eligible or not live:
+                return "Copilot's free allowance is used up or could not be confirmed"
         return exceeds_token_limit(candidate, state, project, staged_contents)
 
     def note_stall(from_provider: str, category: str | None) -> None:
@@ -6865,7 +6955,12 @@ def run(args: argparse.Namespace) -> int:
                         assert cline_result is not None
                         result = cline_result
             else:
-                client = ACPProcess(
+                in_review = os.environ.get("ORCHESTRATOR_STAGED_REVIEW") == "1" and not read_only
+                if in_review and external_destination:
+                    raise OrchestratorError(f"{agent.get('label', name)} can only edit inside the workspace in review mode")
+                if in_review and provider == "github":
+                    cmd = [*cmd, *COPILOT_REVIEW_ARGS]
+                client = (functools.partial(ReviewCopyProcess, staged=staged_contents) if in_review else ACPProcess)(
                     cmd,
                     project,
                     timeout=agent_timeout,

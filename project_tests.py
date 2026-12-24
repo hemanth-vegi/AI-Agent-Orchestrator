@@ -253,8 +253,8 @@ def _remove_stale_copies() -> None:
         _remove_copy(folder, links)
 
 
-def _copy_workspace(project: Path, target: Path, overlay: Mapping[str, object], command: TestCommand,
-                    links: List[Path]) -> None:
+def _copy_workspace(project: Path, target: Path, overlay: Mapping[str, object],
+                    command: Optional[TestCommand] = None, links: Optional[List[Path]] = None) -> None:
     started, total = time.monotonic(), 0
     target.mkdir(parents=True)
     for count, path in enumerate(_files(project)):
@@ -285,7 +285,7 @@ def _copy_workspace(project: Path, target: Path, overlay: Mapping[str, object], 
             destination.write_bytes(content)
         else:
             destination.write_text(str(content), encoding="utf-8", newline="")
-    if command.kind == "node":
+    if command is not None and links is not None and command.kind == "node":
         folder = project / command.folder
         while True:
             if (folder / "node_modules").is_dir():
@@ -295,6 +295,46 @@ def _copy_workspace(project: Path, target: Path, overlay: Mapping[str, object], 
             if folder == project:
                 break
             folder = folder.parent
+
+
+class ReviewCopy:
+    """A copy of the workspace for an agent that writes files itself, so its edits can be reviewed first."""
+
+    def __init__(self, project: Path, staged: Mapping[str, str]):
+        _remove_stale_copies()
+        self.project = Path(project).resolve()
+        self._folder = Path(tempfile.mkdtemp(prefix=COPY_PREFIX)).resolve()
+        self.path = self._folder / "workspace"
+        try:
+            _copy_workspace(self.project, self.path, staged)
+            self._before = self._contents()
+        except BaseException:
+            self.remove()
+            raise
+
+    def _contents(self) -> Dict[str, bytes]:
+        found: Dict[str, bytes] = {}
+        for path in _files(self.path):
+            try:
+                if path.stat().st_size <= MAX_SNAPSHOT_FILE_BYTES:
+                    found[path.relative_to(self.path).as_posix()] = path.read_bytes()
+            except OSError:
+                continue
+        return found
+
+    def edits(self) -> Dict[str, str]:
+        """New and changed text files, by their path in the real workspace."""
+        changed: Dict[str, str] = {}
+        for name, data in self._contents().items():
+            if self._before.get(name) != data:
+                try:
+                    changed[str(self.project / name)] = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+        return changed
+
+    def remove(self) -> None:
+        _remove_copy(self._folder, [])
 
 
 # ---------------------------------------------------------------- running

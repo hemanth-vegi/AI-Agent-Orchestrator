@@ -92,6 +92,11 @@ review. Your files are not changed.
 - **Left out of the copy:** `.env` files. Variables that look like keys or tokens are removed from the test environment.
 - **Settings:** `post_edit_tests.enabled` and `post_edit_tests.timeout_seconds` (45) in `config.json`, or `ORCHESTRATOR_POST_EDIT_TESTS=0`.
 
+### 🤝 8. GitHub Copilot Fallback
+Copilot runs after the free cloud routes, or first when you pick it.
+- **Free credits only:** the balance is read with `gh` before use. Copilot is skipped when the credits are used up, the balance cannot be read, or the account allows paid overage.
+- **Review mode:** Copilot works in a temporary copy without shell access, and its edits wait for your review.
+
 ---
 
 ## 🚀 Quickstart Guide

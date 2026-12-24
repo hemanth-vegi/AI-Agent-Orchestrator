@@ -780,6 +780,8 @@ def get_orchestrator_agents_health(
         if not latest_error and latest_attempt and latest_outcome in {"user_denied", "safety_blocked", "needs_user"}:
             latest_error = _attempt_error_text(latest_attempt)
 
+        if provider_policy and agent.get("name") == "copilot" and enabled and "included_allowance_verified" not in agent:
+            agent = {**agent, **provider_policy.copilot_allowance(Path(__file__).resolve().parent / "state")}
         zero_cost_decision = (
             provider_policy.evaluate_route(agent, evaluation_task=False, config=config)
             if provider_policy else None

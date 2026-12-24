@@ -345,11 +345,25 @@ def test_proxy_conversation_history_and_relay_no_double_injection():
     assert relay_msgs[-1]["content"] == partial
 
 
-def test_config_copilot_disabled_deprecated_models_removed_and_single_store(tmp_path, monkeypatch):
+def test_config_copilot_enabled_after_gemini_deprecated_models_removed_and_single_store(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parent.parent
     cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
     copilot = next(a for a in cfg["agents"] if a["name"] == "copilot")
-    assert copilot["enabled"] is False
+    assert copilot["enabled"] is True
+    assert {"--acp", "--disable-builtin-mcps"} <= set(copilot["args"])
+    names = [a["name"] for a in cfg["agents"]]
+    assert names.index("copilot") == names.index("cline-gemini-flash") + 1
+    # The balance is looked up at run time. Written here, it would keep the route open after the credits ran out.
+    assert not {"included_allowance_verified", "remaining_included_requests"} & set(copilot)
+    funded = {**copilot, "included_allowance_verified": True, "remaining_included_requests": 5}
+    enabled = [funded if a is copilot else a for a in cfg["agents"] if a["enabled"]]
+    for intent in ("code_generation", "debugging", "refactoring", "testing"):
+        order = [a["name"] for a in orchestrator.sort_agents_for_intent(enabled, intent)]
+        assert order.index("cline-gemini-flash") < order.index("copilot") < order.index("cline-ollama-vega")
+    chosen = orchestrator.sort_agents_for_intent(enabled, "code_generation", preferred_agent="copilot")
+    assert chosen[0]["name"] == "copilot"
+    disabled = {a["name"] for a in cfg["agents"] if not a["enabled"]}
+    assert {"cline-zai-glm", "cline-cohere-direct"} <= disabled
     zai = next(a for a in cfg["agents"] if a["name"] == "cline-zai-glm")
     assert zai["enabled"] is False
     cohere = next(a for a in cfg["agents"] if a["name"] == "cline-cohere-direct")

@@ -65,21 +65,6 @@
       "enabled": true
     },
     {
-      "name": "copilot",
-      "label": "GitHub Copilot CLI (included free allowance only)",
-      "type": "acp",
-      "enabled": false,
-      "command": "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\bin\\copilot-shim\\copilot.exe",
-      "args": [
-        "--acp",
-        "--stdio",
-        "--disable-builtin-mcps"
-      ],
-      "timeout_seconds": 900,
-      "tier": "subscription_backup",
-      "zero_cost_only": true
-    },
-    {
       "name": "cline-ling-3.0-flash",
       "label": "Ling 3.0 Flash (free)",
       "type": "cline_cli",
@@ -151,6 +136,21 @@
       ],
       "timeout_seconds": 900,
       "enabled": true,
+      "zero_cost_only": true
+    },
+    {
+      "name": "copilot",
+      "label": "GitHub Copilot CLI (included free allowance only)",
+      "type": "acp",
+      "enabled": true,
+      "command": "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\bin\\copilot-shim\\copilot.exe",
+      "args": [
+        "--acp",
+        "--stdio",
+        "--disable-builtin-mcps"
+      ],
+      "timeout_seconds": 300,
+      "tier": "subscription_backup",
       "zero_cost_only": true
     },
     {
