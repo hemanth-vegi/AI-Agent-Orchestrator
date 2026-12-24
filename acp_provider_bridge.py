@@ -12,6 +12,7 @@ diff patching, and self-healing Python syntax verification.
 from __future__ import annotations
 
 import argparse
+import builtins
 import atexit
 from dataclasses import dataclass, field
 import email.utils
@@ -25,10 +26,12 @@ import re
 import shutil
 import socket
 import subprocess
+import symtable
 import sys
 import tempfile
 import threading
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,13 +45,14 @@ if str(BRIDGE_DIR) not in sys.path:
 
 import orchestrator_runtime
 import provider_streaming
-from provider_policy import APPROVED_FREE_MODELS, PROVIDERS, authorize_model_request
+from provider_policy import APPROVED_FREE_MODELS, PROVIDERS, TOKENS_PER_MINUTE, authorize_model_request, normalize_model_id, route_label
 
 try:
-    from diff_engine import apply_patch, apply_edit_block
+    from diff_engine import apply_patch, apply_edit_block, patch_text
 except ImportError:
     apply_patch = None  # type: ignore
     apply_edit_block = None  # type: ignore
+    patch_text = None  # type: ignore
 
 try:
     import validator
@@ -153,7 +157,7 @@ _TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
 _IMMEDIATE_FAILOVER_HTTP_CODES = frozenset({401, 402, 403, 404, 429})
 _SHORT_RETRY_AFTER_LIMIT_SECONDS = 3.0
 _STREAM_REJECT_HTTP_CODES = frozenset({400, 422})
-_STREAM_REJECT_RE = re.compile(r"(?i)stream|include_usage|unrecognized|unsupported|unknown (?:field|name|parameter)|extra (?:fields|inputs)")
+_STREAM_REJECT_RE = re.compile(r"(?i)stream|include_usage|reasoning|thinking|chat_template|unrecognized|unsupported|unknown (?:field|name|parameter)|extra (?:fields|inputs)")
 # Providers whose endpoint refused a streaming flag, mapped to the ladder step that worked.
 _STREAM_LADDER_START: Dict[str, int] = {}
 
@@ -209,6 +213,14 @@ def _provider_quota_group(provider: str) -> Optional[str]:
     spec = PROVIDERS.get((provider or "").strip().lower())
     return spec.quota_group if spec else None
 
+# Approved NVIDIA routes that answer for a free account, best first. The /models list also names
+# models the account may not call; those return 404.
+_NVIDIA_UNAVAILABLE: set[str] = set()
+_NVIDIA_MODELS: Tuple[str, ...] = (
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+)
+
 CASCADE_STAGES: Tuple[Dict[str, Any], ...] = (
     {
         "stage": 1,
@@ -222,21 +234,21 @@ CASCADE_STAGES: Tuple[Dict[str, Any], ...] = (
         "provider": "groq",
         "label": "Groq",
         "env_var": "GROQ_API_KEY",
-        "default_model": "llama-3.3-70b-versatile",
+        "default_model": "openai/gpt-oss-120b",
     },
     {
         "stage": 3,
         "provider": "gemini",
         "label": "Google Gemini",
         "env_var": "GEMINI_API_KEY",
-        "default_model": "gemini-helium",
+        "default_model": "gemini-3.5-flash-lite",
     },
     {
         "stage": 4,
         "provider": "nvidia",
         "label": "Nvidia NIM",
         "env_var": "NVIDIA_API_KEY",
-        "default_model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "default_model": _NVIDIA_MODELS[0],
     },
     {
         "stage": 5,
@@ -631,7 +643,10 @@ def _http_post_json(
     """
     for attempt in range(max_transient_retries + 1):
         try:
-            with _urlopen_with_timeouts(req, connect_timeout=connect_timeout, read_timeout=read_timeout) as resp:
+            with (
+                provider_streaming.stream_limits(provider_streaming.MAX_STREAM_SECONDS, extend_while_writing=True),
+                _urlopen_with_timeouts(req, connect_timeout=connect_timeout, read_timeout=read_timeout) as resp,
+            ):
                 status = int(getattr(resp, "status", 200) or 200)
                 parsed = reader(resp) if reader is not None else json.loads(resp.read().decode("utf-8"))
             if not isinstance(parsed, dict):
@@ -698,6 +713,22 @@ def _http_post_json(
                 retry_after=retry_after,
                 error_category=category,
                 error_summary=error_summary,
+                provider=provider,
+                model=model,
+            )
+        except provider_streaming.OversizedEditError as oe:
+            return None, None, ProviderCallResult(
+                error_category="oversized_edit", error_summary=str(oe), provider=provider, model=model
+            )
+        except (
+            provider_streaming.StreamCancelledError,
+            provider_streaming.StreamDeadlineError,
+            provider_streaming.RepeatedOutputError,
+        ) as se:
+            cancelled = isinstance(se, provider_streaming.StreamCancelledError)
+            return None, None, ProviderCallResult(
+                error_category="cancelled" if cancelled else "timeout",
+                error_summary=f"{provider.title()} request stopped: {se}",
                 provider=provider,
                 model=model,
             )
@@ -862,8 +893,8 @@ def _discover_groq_models(api_key: str, timeout: int = 10) -> List[str]:
 def _select_best_groq_model(requested_model: str, api_key: str) -> Tuple[str, bool]:
     """Return (selected_model, catalog_verified) for Groq using 10-min cached /models discovery."""
     preferred = [
-        "llama-3.3-70b-versatile",
         "openai/gpt-oss-120b",
+        "llama-3.3-70b-versatile",
         "qwen/qwen3-32b",
         "llama-3.1-8b-instant",
     ]
@@ -884,7 +915,7 @@ def _select_best_groq_model(requested_model: str, api_key: str) -> Tuple[str, bo
             return chat_candidates[0], True
     if requested_model and requested_model.lower() in approved:
         return requested_model, False
-    return "llama-3.3-70b-versatile", False
+    return "openai/gpt-oss-120b", False
 
 
 def _gemini_key_hash(api_key: str) -> str:
@@ -948,14 +979,13 @@ def _gemini_model_candidates(preferred_model: str, api_key: str, force_refresh: 
             for m in (
                 persisted,
                 clean_req,
-                "gemini-helium",
+                "gemini-3.5-flash-lite",
                 "gemini-4-hydrogen",
                 "gemini-3.8-flash",
-                "gemini-3.5-flash-lite",
             )
             if m and m.lower() not in failed_set
         ]
-        return (fallback_list or [clean_req or "gemini-helium"]), False
+        return (fallback_list or [clean_req or "gemini-3.5-flash-lite"]), False
 
     def _is_text_gemini(m: str) -> bool:
         ml = m.lower()
@@ -995,10 +1025,9 @@ def _gemini_model_candidates(preferred_model: str, api_key: str, force_refresh: 
     # Prefer known-working fast flash models first so the first probe succeeds
     # without wasting time on deprecated or non-existent model IDs.
     for fixed in (
-        "gemini-helium",
+        "gemini-3.5-flash-lite",
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
-        "gemini-3.5-flash-lite",
     ):
         _add(fixed)
     if clean_req and "preview" not in clean_req.lower():
@@ -1019,35 +1048,6 @@ def resolve_gemini_model(preferred_model: str, api_key: str, *, force_refresh: b
 
 def _select_best_gemini_model(requested_model: str, api_key: str) -> Tuple[str, bool]:
     return resolve_gemini_model(requested_model, api_key)
-
-
-def _discover_nvidia_models(api_key: str, timeout: int = 10) -> List[str]:
-    cache_key = f"nvidia:{hashlib.sha256(api_key.encode('utf-8')).hexdigest()[:12]}"
-    now = time.monotonic()
-    with _COOLDOWN_LOCK:
-        cached = _MODEL_DISCOVERY_CACHE.get(cache_key)
-        if cached and cached[0] > now:
-            return list(cached[1])
-    url = "https://integrate.api.nvidia.com/v1/models"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": _STD_USER_AGENT,
-        },
-        method="GET",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        rows = data.get("data") if isinstance(data, dict) else []
-        ids = [str(r.get("id", "")).strip() for r in (rows or []) if isinstance(r, dict) and r.get("id")]
-        if ids:
-            with _COOLDOWN_LOCK:
-                _MODEL_DISCOVERY_CACHE[cache_key] = (now + _DISCOVERY_TTL_SECONDS, list(ids))
-        return ids
-    except Exception:
-        return []
 
 
 def _call_openrouter_via_curl(
@@ -1150,7 +1150,7 @@ def _call_gemini_once(
 
     payload: Dict[str, Any] = {
         "contents": merged,
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": GEMINI_OUTPUT_TOKENS},
     }
     if system_parts:
         sys_text = "\n\n".join(system_parts)
@@ -1216,6 +1216,31 @@ def _call_gemini_once(
     ))
 
 
+# Large enough for a real multi-file edit. Gemini was cut off at 4096 in the middle of one.
+OUTPUT_TOKENS = 8192
+GEMINI_OUTPUT_TOKENS = 16384
+# Files named in the task are sent with it, up to this size, which saves a round of reading.
+PRELOAD_CHARS = 60_000
+# Kept free for the answer when checking a request against a tokens-per-minute limit.
+REPLY_RESERVE_TOKENS = 1000
+
+
+def _request_options(provider: str, model: str) -> Dict[str, Any]:
+    """Output limit and thinking settings. Left alone, these models can think until their time is up."""
+    if provider == "openrouter":
+        return {"max_tokens": OUTPUT_TOKENS, "reasoning": {"enabled": False}}
+    if provider == "nvidia":
+        options: Dict[str, Any] = {"max_tokens": OUTPUT_TOKENS}
+        if "/nemotron-3" in model:
+            options.update(reasoning_budget=512, chat_template_kwargs={"enable_thinking": True})
+        return options
+    if provider == "cloudflare":
+        return {"max_tokens": OUTPUT_TOKENS, "chat_template_kwargs": {"enable_thinking": False}}
+    if provider == "groq" and "gpt-oss" in model:
+        return {"reasoning_effort": "low"}
+    return {}
+
+
 def call_gemini(model: str, messages: str | List[Dict[str, str]], api_key: str, timeout: int = 30) -> ProviderCallResult:
     clean_key = sanitize_env_value(api_key)
     kh = _gemini_key_hash(clean_key)
@@ -1226,6 +1251,8 @@ def call_gemini(model: str, messages: str | List[Dict[str, str]], api_key: str, 
     primary_timeout = min(max(int(timeout), 1), _GEMINI_ATTEMPT_TIMEOUT_SECONDS)
     wall_deadline = time.monotonic() + min(max(int(timeout), 30), 45)
     first_res = _call_gemini_once(clean_model, messages, clean_key, primary_timeout, catalog_verified)
+    if first_res.error_category == "oversized_edit":
+        return first_res
     if first_res.ok or _is_token_depleted(first_res.finish_reason):
         with _COOLDOWN_LOCK:
             _RESOLVED_GEMINI_MODEL_CACHE[kh] = clean_model
@@ -1265,7 +1292,10 @@ def call_gemini(model: str, messages: str | List[Dict[str, str]], api_key: str, 
             continue
         if tried >= max_fallbacks or time.monotonic() >= wall_deadline:
             break
-        remaining_budget = max(5, int(min(primary_timeout, wall_deadline - time.monotonic())))
+        remaining_budget = int(min(primary_timeout, wall_deadline - time.monotonic()))
+        if tried and remaining_budget < 10:
+            break  # too short for an answer; the next provider gets the time instead
+        remaining_budget = max(5, remaining_budget)
         tried += 1
         cand_res = _call_gemini_once(cand, messages, clean_key, remaining_budget, retry_verified)
         if cand_res.ok or _is_token_depleted(cand_res.finish_reason):
@@ -1443,6 +1473,7 @@ def call_openai_compatible(
     if clean_key:
         headers["Authorization"] = f"Bearer {clean_key}"
 
+    options = _request_options(provider, model)
     ladder = [
         urllib.request.Request(
             url,
@@ -1451,6 +1482,7 @@ def call_openai_compatible(
             method="POST",
         )
         for flags in (
+            *([{"stream": True, "stream_options": {"include_usage": True}, **options}] if options else []),
             {"stream": True, "stream_options": {"include_usage": True}},
             {"stream": True},
             {},
@@ -1528,7 +1560,35 @@ def call_openrouter(model: str, messages: str | List[Dict[str, str]], api_key: s
     return res
 
 
+_GROQ_RECENT: List[Tuple[float, int]] = []
+
+
 def call_groq(model: str, messages: str | List[Dict[str, str]], api_key: str, timeout: int = 30) -> ProviderCallResult:
+    """Call Groq, unless the request cannot fit in what is left of this minute's token limit."""
+    limit = TOKENS_PER_MINUTE["groq"]
+    texts = [messages] if isinstance(messages, str) else [str(m.get("content") or "") for m in messages]
+    need = provider_streaming.estimate_tokens(sum(map(len, texts))) + REPLY_RESERVE_TOKENS
+    now = time.monotonic()
+    _GROQ_RECENT[:] = [(at, used) for at, used in _GROQ_RECENT if now - at < 60]
+    recent = sum(used for _, used in _GROQ_RECENT)
+    if need + recent > limit:
+        return ProviderCallResult(
+            error_category="request_too_large",
+            error_summary=(
+                f"Not sent: Groq allows {limit} tokens a minute, this step needs about {need} "
+                f"and {recent} were just used"
+            ),
+            provider="groq",
+            model=model,
+        )
+    res = _call_groq(model, messages, api_key, timeout)
+    if res.ok:
+        usage = provider_streaming.normalize_usage(res.usage)
+        _GROQ_RECENT.append((time.monotonic(), usage[2] if usage else need))
+    return res
+
+
+def _call_groq(model: str, messages: str | List[Dict[str, str]], api_key: str, timeout: int) -> ProviderCallResult:
     clean_key = sanitize_env_value(api_key)
     clean_model, catalog_verified = _select_best_groq_model(model, clean_key)
     if catalog_verified:
@@ -1550,20 +1610,19 @@ def call_groq(model: str, messages: str | List[Dict[str, str]], api_key: str, ti
     if (
         res.status_code in {400, 404}
         and res.error_category in {"model_not_found", "bad_request"}
-        and clean_model != "llama-3.1-8b-instant"
+        and clean_model != "openai/gpt-oss-120b"
     ):
-        _VERIFIED_DISCOVERED_MODELS.add(("groq", "llama-3.1-8b-instant"))
         return _coerce_provider_result(
             call_openai_compatible(
                 "https://api.groq.com/openai/v1/chat/completions",
-                "llama-3.1-8b-instant",
+                "openai/gpt-oss-120b",
                 messages,
                 clean_key,
                 timeout=timeout,
                 provider="groq",
             ),
             provider="groq",
-            model="llama-3.1-8b-instant",
+            model="openai/gpt-oss-120b",
         )
     return res
 
@@ -1571,41 +1630,20 @@ def call_groq(model: str, messages: str | List[Dict[str, str]], api_key: str, ti
 def call_nvidia(model: str, messages: str | List[Dict[str, str]], api_key: str, timeout: int = 30) -> ProviderCallResult:
     clean_key = sanitize_env_value(api_key)
     url = "https://integrate.api.nvidia.com/v1/chat/completions"
-    primary = model or "nvidia/nemotron-3-ultra-550b-a55b"
-    res = _coerce_provider_result(
-        call_openai_compatible(url, primary, messages, clean_key, timeout=timeout, provider="nvidia"),
-        provider="nvidia",
-        model=primary,
-    )
-    if res.ok or _is_token_depleted(res.finish_reason):
-        return res
-    if res.status_code == 404 and res.error_category == "model_not_found":
-        discovered = _discover_nvidia_models(clean_key)
-        preferred_order = [
-            "meta/llama-3.3-70b-instruct",
-            "qwen/qwen2.5-coder-32b-instruct",
-            "nvidia/llama-3.3-nemotron-super-49b-v1",
-            "nvidia/llama-3.1-nemotron-70b-instruct",
-            "meta/llama-3.1-8b-instruct",
-        ]
-        chosen = ""
-        disc_lower = {m.lower(): m for m in discovered}
-        for cand in preferred_order:
-            if cand.lower() in disc_lower:
-                chosen = disc_lower[cand.lower()]
-                break
-        if not chosen:
-            for m in discovered:
-                if m != primary and not any(skip in m.lower() for skip in ("embed", "rerank", "reward", "guard", "vision-only")):
-                    chosen = m
-                    break
-        if chosen:
-            _VERIFIED_DISCOVERED_MODELS.add(("nvidia", chosen.lower()))
-            return _coerce_provider_result(
-                call_openai_compatible(url, chosen, messages, clean_key, timeout=timeout, provider="nvidia"),
-                provider="nvidia",
-                model=chosen,
-            )
+    candidates = list(dict.fromkeys([model or _NVIDIA_MODELS[0], *_NVIDIA_MODELS]))
+    with _COOLDOWN_LOCK:
+        # A 404 means this account cannot call the model, so asking again is a wasted round trip.
+        candidates = [m for m in candidates if m not in _NVIDIA_UNAVAILABLE] or candidates[:1]
+    for cand in candidates:
+        res = _coerce_provider_result(
+            call_openai_compatible(url, cand, messages, clean_key, timeout=timeout, provider="nvidia"),
+            provider="nvidia",
+            model=cand,
+        )
+        if res.status_code != 404:
+            break
+        with _COOLDOWN_LOCK:
+            _NVIDIA_UNAVAILABLE.add(cand)
     return res
 
 
@@ -1806,6 +1844,16 @@ class _PersistentCopilotACPClient:
         self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
         self.proc.stdin.flush()
 
+    def _drain(self) -> None:
+        """Drop output that arrived after the previous turn, so it cannot join the next answer."""
+        while True:
+            try:
+                if self.lines.get_nowait() is None:
+                    self.lines.put(None)
+                    return
+            except queue.Empty:
+                return
+
     def _wait_response(self, req_id: int, timeout: float) -> Tuple[Dict[str, Any], str]:
         deadline = time.monotonic() + float(timeout)
         chunks: List[str] = []
@@ -1849,6 +1897,9 @@ class _PersistentCopilotACPClient:
                 )
                 self._send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": {"outcome": "selected", "optionId": opt_id}}})
             elif method == "session/update":
+                sid = (msg.get("params") or {}).get("sessionId")
+                if sid and self.session_id and sid != self.session_id:
+                    continue
                 upd = (msg.get("params") or {}).get("update") or {}
                 if isinstance(upd, dict) and upd.get("sessionUpdate") in {"agent_message_chunk", "agent_message", "text"}:
                     content = upd.get("content")
@@ -1919,15 +1970,25 @@ class _PersistentCopilotACPClient:
         work_dir = cwd if (cwd and Path(cwd).is_dir()) else str(BRIDGE_DIR)
         with self._lock:
             sid = self._ensure_session(exe, work_dir, timeout=min(float(timeout), _COPILOT_ACP_TIMEOUT_SECONDS))
+            self._drain()
             pid = self.next_id
             self.next_id += 1
-            self._send({
-                "jsonrpc": "2.0",
-                "id": pid,
-                "method": "session/prompt",
-                "params": {"sessionId": sid, "prompt": [{"type": "text", "text": prompt_text}]},
-            })
-            _res, text = self._wait_response(pid, timeout=float(timeout))
+            try:
+                self._send({
+                    "jsonrpc": "2.0",
+                    "id": pid,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": prompt_text}]},
+                })
+                _res, text = self._wait_response(pid, timeout=float(timeout))
+            except Exception:
+                # The turn may still be running, so its session must never serve another prompt.
+                try:
+                    self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
+                except Exception:
+                    pass
+                self.close()
+                raise
             if not text.strip():
                 raise RuntimeError("Copilot ACP returned empty text")
             return text.strip()
@@ -2028,7 +2089,12 @@ def call_ollama(model: str, messages: str | List[Dict[str, str]], timeout: int =
     )
     telemetry = provider_streaming.CallTelemetry("ollama", target_model, std_msgs)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with (
+            provider_streaming.stream_limits(
+                max(timeout, provider_streaming.MAX_STREAM_SECONDS), extend_while_writing=True
+            ),
+            urllib.request.urlopen(req, timeout=timeout) as resp,
+        ):
             data = provider_streaming.read_ollama_stream(resp, telemetry.on_delta)
     except Exception as exc:
         # Nothing was generated unless the stream had started.
@@ -2045,6 +2111,21 @@ def call_ollama(model: str, messages: str | List[Dict[str, str]], timeout: int =
     ))
 
 
+# When a model fails and another one answers, later steps go straight to the one that works. The
+# time limit is for the proxy, which outlives a turn; a bridge process ends with its turn.
+PINNED_MODEL_SECONDS = 600.0
+_PINNED_MODELS: Dict[Tuple[str, str], Tuple[str, float]] = {}
+
+
+def active_model(provider: str, model: str) -> str:
+    """The model that requests for this route go to now: the configured one or its working fallback."""
+    prov = provider.lower().strip()
+    model = normalize_model_id(prov, model)
+    with _COOLDOWN_LOCK:
+        pinned, until = _PINNED_MODELS.get((prov, model), ("", 0.0))
+    return pinned if time.monotonic() < until else model
+
+
 def call_provider_messages(
     provider: str,
     model: str,
@@ -2054,6 +2135,24 @@ def call_provider_messages(
 ) -> ProviderCallResult:
     """Unified multi-message conversation caller returning structured ProviderCallResult."""
     prov = provider.lower().strip()
+    wanted = normalize_model_id(prov, model)
+    using = active_model(prov, wanted)
+    res = _call_provider_route(prov, using, messages, env, timeout)
+    with _COOLDOWN_LOCK:
+        if res.ok and res.model and wanted and res.model != using:
+            _PINNED_MODELS[(prov, wanted)] = (res.model, time.monotonic() + PINNED_MODEL_SECONDS)
+        elif not res.ok and using != wanted and res.error_category != "oversized_edit":
+            _PINNED_MODELS.pop((prov, wanted), None)
+    return res
+
+
+def _call_provider_route(
+    prov: str,
+    model: str,
+    messages: List[Dict[str, str]],
+    env: Dict[str, str],
+    timeout: int,
+) -> ProviderCallResult:
     cd = get_provider_cooldown(prov, model=model)
     if cd is not None:
         rem, reason, detail = cd
@@ -2109,7 +2208,7 @@ def call_provider_messages(
     elif prov == "ollama":
         return _coerce_provider_result(call_ollama(model, messages, timeout=timeout), prov, model or "vega:latest")
     else:
-        raise ValueError(f"Unknown provider '{provider}'")
+        raise ValueError(f"Unknown provider '{prov}'")
 
 
 def cascade_chat(
@@ -2308,7 +2407,9 @@ def clean_chat_response_text(text: str) -> str:
     """Strip internal tool markers, broken diff markers, and duplicate FILE blocks."""
     if not isinstance(text, str) or not text:
         return ""
-    cleaned = re.sub(r"@@(?:READ|LIST):[^@\r\n]*@@", "", text)
+    cleaned = provider_streaming.INSPECT_MARKER_RE.sub("", text)
+    cleaned = provider_streaming.strip_tool_markup(cleaned)
+    cleaned = re.sub(r"@@(?:READ|LIST):\s*@@", "", cleaned)
     cleaned = re.sub(r"(?m)^\s*<<<<<<<\s*END\s*$\r?\n?", "", cleaned)
     cleaned = re.sub(r"(?m)^\s*>>>>>>>\s*END\s*$\r?\n?", "", cleaned)
     # Deduplicate repeated ### FILE: <path> fenced code blocks
@@ -2340,6 +2441,91 @@ def extract_code_block(text: str) -> Optional[str]:
     if m:
         return m.group(1).rstrip() + "\n"
     return None
+
+
+_FILE_HEADER_RE = re.compile(r"(?im)^[ \t]*#{1,4}[ \t]*FILE:[ \t]*[`*\"']*([^\r\n`*?<>|\"']+\.[a-z0-9_]{1,10})[`*\"']*[ \t]*\r?$")
+_SEARCH_BLOCK_RE = re.compile(r"(?ms)^<<<<<<< SEARCH[ \t]*\r?\n.*?^>>>>>>> REPLACE")
+
+
+def _join_split_blocks(text: str) -> str:
+    """Repair a form seen from OpenRouter models: the two halves in separate fences, joined by "<<<<<<< REPLACE"."""
+    if not re.search(r"(?m)^<<<<<<< REPLACE", text):
+        return text
+    out: List[str] = []
+    state = ""
+    for line in text.split("\n"):
+        mark = line.rstrip()
+        if mark == "<<<<<<< SEARCH":
+            state = "search"
+        elif mark == "<<<<<<< REPLACE" and state in {"search", "between"}:
+            state, line = "replace", "======="
+        elif state in {"search", "between"} and mark.startswith("```"):
+            state = "between"
+            continue
+        elif state == "between" and not mark:
+            continue
+        elif state == "replace" and mark.startswith("```"):
+            out.append(">>>>>>> REPLACE")
+            state = ""
+        elif mark in {"=======", ">>>>>>> REPLACE"} or state == "between":
+            state = ""
+        out.append(line)
+    return "\n".join(out)
+
+
+def _undefined_names(source: str) -> set[str]:
+    """Names that functions use but nothing in the file defines, such as a variable whose first line was edited away."""
+    top = symtable.symtable(source, "file", "exec")
+    known = {s.get_name() for s in top.get_symbols() if s.is_assigned() or s.is_imported() or s.is_namespace()}
+    known |= set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__path__", "__class__", "__spec__", "__package__"}
+    used: set[str] = set()
+    tables = [top]
+    while tables:
+        table = tables.pop()
+        tables.extend(table.get_children())
+        for symbol in table.get_symbols():
+            if symbol.is_global() or table is top:
+                (known if symbol.is_assigned() else used).add(symbol.get_name())
+    return used - known
+
+
+def python_problem(new: str, old: str) -> str:
+    """Say how an edit broke a Python file, with the lines around it, or return an empty string."""
+    new, old = new.lstrip("\ufeff"), old.lstrip("\ufeff")
+    try:
+        compile(new, "file", "exec", dont_inherit=True)
+    except (SyntaxError, ValueError) as exc:
+        line = getattr(exc, "lineno", None) or 1
+        problem = f"{getattr(exc, 'msg', exc)} at line {line}"
+    else:
+        if "import *" in new:
+            return ""
+        try:
+            missing = _undefined_names(new) - _undefined_names(old)
+        except (SyntaxError, ValueError):
+            return ""
+        if not missing:
+            return ""
+        name = sorted(missing)[0]
+        line = next((n for n, text in enumerate(new.splitlines(), 1) if re.search(rf"\b{re.escape(name)}\b", text)), 1)
+        problem = f"the name '{name}' is used at line {line} but never defined"
+    lines = new.splitlines()
+    start = max(0, line - 9)
+    around = "\n".join(f"{n}: {text}" for n, text in enumerate(lines[start:line + 5], start + 1))
+    return f"{problem}. With the edit, the file would read:\n{around}"
+
+
+def extract_search_blocks(text: str) -> List[Tuple[str, str]]:
+    """Every complete SEARCH/REPLACE block under its ``### FILE:`` line, however it is fenced or explained."""
+    text = _join_split_blocks(text.replace("\r\n", "\n"))
+    headers = list(_FILE_HEADER_RE.finditer(text))
+    found: Dict[str, List[str]] = {}
+    for i, header in enumerate(headers):
+        section = text[header.end():headers[i + 1].start() if i + 1 < len(headers) else len(text)]
+        blocks = [m.group(0) for m in _SEARCH_BLOCK_RE.finditer(section)]
+        if blocks:
+            found.setdefault(header.group(1).strip(), []).extend(blocks)
+    return [(path, "\n".join(blocks) + "\n") for path, blocks in found.items()]
 
 
 def extract_multi_file_blocks(text: str | None) -> List[Tuple[str, str]]:
@@ -2404,6 +2590,18 @@ def _prompt_task_text(prompt_text: str) -> str:
     if current_section:
         sections.append(current_section)
     return "\n".join(section for section in sections if section)
+
+
+def named_workspace_files(task_text: str, cwd: Path) -> List[str]:
+    """Existing files that the task mentions by path."""
+    found: List[str] = []
+    for m in re.finditer(r'(?:^|[\s"\'`(])([a-zA-Z0-9_.\-/\\]+\.[a-zA-Z0-9_]{1,6})', task_text):
+        cand_f = m.group(1).strip().rstrip(".,;:?!")
+        cand_p = (cwd / cand_f) if not Path(cand_f).is_absolute() else Path(cand_f)
+        if cand_p.exists() and cand_f.lower() not in {"config.json", "config.yaml", "latest.json"}:
+            if cand_f not in found:
+                found.append(cand_f)
+    return found
 
 
 def _is_write_intent(prompt_text: str, task_text: str) -> bool:
@@ -2492,6 +2690,45 @@ def _wrap_single_unlabelled_code_block(
     return (prefix + "\n" if prefix else "") + header + response_text[match.start():]
 
 
+EDIT_RULES = """HOW TO SEND EDITS TO EXISTING FILES (a program applies them; keep every SEARCH block under 25 lines):
+- Write one small block for each spot that changes. Copy only the changed lines plus 1-2 unchanged lines, exactly as they are in the file.
+- For several changes in one function, write several small blocks under one ### FILE: line. Never paste a whole function, its docstring or lines that stay the same.
+- To replace a longer part, such as a whole function, SEARCH for its first 2 lines, then a line with only ..., then its last 2 lines. REPLACE then has all the new lines. The first and last lines must each be found once in the file.
+- To insert code, SEARCH for the one line it goes after and repeat that line in REPLACE.
+- Do not use unified diffs (@@ lines, + and - prefixes).
+Example with two small edits and one longer part in one file:
+### FILE: pkg/shop.py
+```python
+<<<<<<< SEARCH
+    total = price * count
+=======
+    total = price * count * (1 - discount)
+>>>>>>> REPLACE
+<<<<<<< SEARCH
+    for row in rows:
+        save(conn, row)
+=======
+    save_many(conn, rows)
+>>>>>>> REPLACE
+<<<<<<< SEARCH
+def report(rows):
+    lines = []
+...
+    logger.info("Report has %d lines", len(lines))
+    return lines
+=======
+def report(rows):
+    return [str(row) for row in rows]
+>>>>>>> REPLACE
+```"""
+
+_PERMISSION_STALL_RE = re.compile(
+    r"(?i)\b(?:need|needs|require|requires|grant|give|awaiting)\b[^.\n]{0,40}\b(?:permission|access|approval)\b"
+    r"[^.\n]{0,40}\b(?:read|open|view|inspect|list|edit|modify|change)"
+)
+_UNIFIED_DIFF_RE = re.compile(r"(?m)^(?:@@(?: |$)|--- a/|\+\+\+ b/)")
+
+
 def _build_system_instruction(provider: str, cwd: Path, read_only: bool = False) -> str:
     if read_only:
         return (
@@ -2540,6 +2777,8 @@ def _build_system_instruction(provider: str, cwd: Path, read_only: bool = False)
         "  @@READ: relative/path.py@@\n"
         "  @@LIST: relative/dir@@\n"
         "- Before editing an existing file you have not been shown, @@READ@@ it first and wait; never guess its contents.\n"
+        "- Each SEARCH holds only the lines that change plus one or two lines around them, at most 25 lines, copied "
+        "exactly. Use several blocks per file. Never repeat a whole function.\n"
         "- Conclude your work with a clear summary when all files are updated.\n"
     )
 
@@ -2548,8 +2787,13 @@ def extract_and_apply_edits(
     response_text: str,
     cwd: Path,
     explicit_dest: Optional[Path] = None,
+    staged: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Universal multi-pattern edit extractor: parses Pattern A, B, C edits and applies them via diff_engine."""
+    """Universal multi-pattern edit extractor: parses Pattern A, B, C edits and applies them via diff_engine.
+
+    ``staged`` holds content that is waiting for review. In staged mode edits build on it, and it is updated.
+    """
+    staged = {} if staged is None else staged
     if not response_text:
         return []
 
@@ -2558,8 +2802,7 @@ def extract_and_apply_edits(
     extracted_blocks: List[Tuple[str, str]] = []
 
     # Pattern A & B
-    blocks = extract_multi_file_blocks(response_text)
-    for p_str, b_code in blocks:
+    for p_str, b_code in extract_search_blocks(response_text) + extract_multi_file_blocks(response_text):
         if p_str not in seen_paths:
             seen_paths.add(p_str)
             extracted_blocks.append((p_str, b_code))
@@ -2601,29 +2844,68 @@ def extract_and_apply_edits(
             })
             continue
 
+        is_patch = "<<<<<<< SEARCH" in code_body
+        if not is_patch and target_path.is_file() and _UNIFIED_DIFF_RE.search(code_body):
+            edits.append({
+                "path": str(target_path),
+                "relative_path": fpath_str,
+                "status": "error",
+                "error": "This was a unified diff, which cannot be applied. Send SEARCH/REPLACE blocks.",
+            })
+            continue
+
+        if not is_patch and target_path.is_file():
+            existing = staged.get(str(target_path)) or safe_read_file(target_path)[1]
+            if existing.count("\n") >= 60 and code_body.count("\n") * 3 < existing.count("\n"):
+                edits.append({
+                    "path": str(target_path),
+                    "relative_path": fpath_str,
+                    "status": "error",
+                    "error": "This is only a part of the file, and it would replace all of it. Send SEARCH/REPLACE blocks.",
+                })
+                continue
+
         if staged_mode:
             staged_content = code_body
-            if "<<<<<<< SEARCH" in code_body and target_path.exists():
+            before = staged.get(str(target_path))
+            if before is None and target_path.is_file():
+                before = safe_read_file(target_path)[1]
+            if is_patch:
                 try:
-                    base_txt = target_path.read_text(encoding="utf-8", errors="replace")
-                    pat = re.compile(
-                        r"<<<<<<< SEARCH\r?\n(.*?)\r?\n=======\r?\n(.*?)\r?\n>>>>>>> REPLACE",
-                        re.DOTALL,
-                    )
-                    for m in pat.finditer(code_body):
-                        if m.group(1) in base_txt:
-                            base_txt = base_txt.replace(m.group(1), m.group(2), 1)
-                    staged_content = base_txt
-                except Exception:
-                    staged_content = code_body
+                    base_txt = staged.get(str(target_path))
+                    if base_txt is None:
+                        base_txt = ""
+                        if target_path.exists():
+                            with open(target_path, encoding="utf-8", errors="replace", newline="") as fh:
+                                base_txt = fh.read()
+                    staged_content = patch_text(base_txt, code_body)
+                except (OSError, ValueError) as exc:
+                    edits.append({
+                        "path": str(target_path),
+                        "relative_path": fpath_str,
+                        "status": "error",
+                        "error": str(exc),
+                    })
+                    continue
+            syntax_error = python_problem(staged_content, before or "") if target_path.suffix.lower() == ".py" else ""
+            if syntax_error and before and not python_problem(before, before):
+                # The file was fine, so keep it that way for the user, this model and the next one.
+                edits.append({
+                    "path": str(target_path),
+                    "relative_path": fpath_str,
+                    "status": "error",
+                    "error": f"The edit was not kept because it breaks the file: {syntax_error}",
+                })
+                continue
+            staged[str(target_path)] = staged_content
             edits.append({
                 "path": str(target_path),
                 "relative_path": fpath_str,
                 "status": "staged",
                 "staged_content": staged_content,
                 "result": {"status": "staged", "message": "File changes staged for user review."},
-                "syntax_ok": True,
-                "syntax_error": "",
+                "syntax_ok": not syntax_error,
+                "syntax_error": syntax_error,
             })
             continue
 
@@ -2725,7 +3007,7 @@ def _normalize_tool_dict(parsed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not isinstance(tool_name, str):
         return None
     tn = tool_name.lower().strip()
-    params = parsed.get("parameters") or parsed.get("params") or parsed.get("args") or parsed
+    params = parsed.get("parameters") or parsed.get("params") or parsed.get("args") or parsed.get("arguments") or parsed
     if not isinstance(params, dict):
         params = {}
 
@@ -2787,6 +3069,16 @@ def extract_tool_requests(text: str) -> List[Dict[str, Any]]:
         else:
             requests.append({"tool": fn_name, **params})
 
+    # GLM style: <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>
+    for m in re.finditer(r"<tool_call>\s*([\w\-]+)\s*(<arg_key>(?:(?!<tool_call>)[\s\S])*?)</tool_call>", text, re.IGNORECASE):
+        args = re.findall(
+            r"<arg_key>\s*([\w\-]+)\s*</arg_key>\s*<arg_value>([\s\S]*?)</arg_value>", m.group(2), re.IGNORECASE
+        )
+        if args:
+            norm = _normalize_tool_dict({"tool": m.group(1).lower(), "args": {k: v.strip() for k, v in args}})
+            if norm and norm not in requests:
+                requests.append(norm)
+
     # 2. Balanced JSON objects anywhere in text or fenced code blocks
     for obj in extract_json_objects(text):
         if any(k in obj for k in ("tool", "name", "function", "action")):
@@ -2845,7 +3137,7 @@ class ACPBridgeServer:
     ):
         self.read_only = bool(read_only)
         self.provider = provider.lower()
-        self.model = model
+        self.model = normalize_model_id(self.provider, model)
         self.auto_approve = bool(auto_approve or os.environ.get("ORCHESTRATOR_AUTO_APPROVE") == "1")
         self.explicit_destination = Path(explicit_destination).expanduser().resolve(strict=False) if explicit_destination else None
         self.env = load_env()
@@ -2853,8 +3145,17 @@ class ACPBridgeServer:
         self.cwd: Path = BRIDGE_DIR
         self.req_counter = 100
         self.written_files: List[str] = []
+        # Full content of files that are staged for review, including edits by earlier agents in this run.
+        self.staged: Dict[str, str] = {}
+        overlay = os.environ.get("ORCHESTRATOR_STAGED_OVERLAY")
+        if overlay:
+            try:
+                self.staged = {str(k): str(v) for k, v in json.loads(Path(overlay).read_text(encoding="utf-8")).items()}
+            except (OSError, ValueError, AttributeError):
+                self.staged = {}
         self._prompt_update_count = 0
         self.last_call_meta: Dict[str, Any] = {}
+        self.inbox: Optional[provider_streaming.AcpInbox] = None
 
     def send_json(self, data: Dict[str, Any]) -> None:
         payload = json.dumps(data, ensure_ascii=False)
@@ -2889,6 +3190,17 @@ class ACPBridgeServer:
             },
         })
 
+    def report_file_read(self, path: Path) -> None:
+        """Tell the orchestrator which file was read, so a later agent does not have to start over."""
+        self.send_json({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": self.session_id,
+                "update": {"sessionUpdate": provider_streaming.FILE_READ_UPDATE_KIND, "path": str(path)},
+            },
+        })
+
     def request_permission(self, title: str, raw_input: Any) -> bool:
         if self.auto_approve or os.environ.get("ORCHESTRATOR_AUTO_APPROVE") == "1":
             return True
@@ -2912,7 +3224,7 @@ class ACPBridgeServer:
             }
         }
         self.send_json(msg)
-        for line in sys.stdin:
+        for line in self.inbox or sys.stdin:
             line = line.strip()
             if not line:
                 continue
@@ -2927,7 +3239,7 @@ class ACPBridgeServer:
     def _apply_response_edits(self, response_text: str) -> List[Dict[str, Any]]:
         if self.read_only:
             return []
-        edits = extract_and_apply_edits(response_text, self.cwd, self.explicit_destination)
+        edits = extract_and_apply_edits(response_text, self.cwd, self.explicit_destination, self.staged)
         for ed in edits:
             if ed.get("status") == "staged":
                 target_p = ed.get("path")
@@ -2949,6 +3261,12 @@ class ACPBridgeServer:
                 if target_p and target_p not in self.written_files:
                     self.written_files.append(target_p)
         return edits
+
+    def _current_text(self, path: Path) -> Tuple[bool, str]:
+        """The file as the task has left it so far, including edits that are still waiting for review."""
+        if str(path) in self.staged:
+            return True, self.staged[str(path)]
+        return safe_read_file(path)
 
     def _blind_overwrites(self, response_text: str, prompt_text: str, seen: set[Path]) -> List[Path]:
         """Existing files the model would replace wholesale without having been shown them."""
@@ -2980,13 +3298,7 @@ class ACPBridgeServer:
             if write_intent
             else None
         )
-        expected_files: List[str] = []
-        for m in re.finditer(r'(?:^|[\s"\'`])([a-zA-Z0-9_.\-/\\]+\.[a-zA-Z0-9_]{1,6})', task_text):
-            cand_f = m.group(1).strip().rstrip(".,;:?!")
-            cand_p = (self.cwd / cand_f) if not Path(cand_f).is_absolute() else Path(cand_f)
-            if cand_p.exists() and cand_f.lower() not in {"config.json", "config.yaml", "latest.json"}:
-                if cand_f not in expected_files:
-                    expected_files.append(cand_f)
+        expected_files = named_workspace_files(task_text, self.cwd)
 
         system_instruction = _build_system_instruction(self.provider, self.cwd, self.read_only)
 
@@ -2994,6 +3306,48 @@ class ACPBridgeServer:
             {"role": "system", "content": system_instruction},
             {"role": "user", "content": prompt_text},
         ]
+
+        # What the model has been shown of each file, so the same content is never sent twice.
+        shown: Dict[Path, str] = {}
+
+        def show_file(path: Path, name: str) -> str:
+            ok, text = self._current_text(path)
+            header = f"[TOOL: read_file '{name}']:"
+            if not ok:
+                return f"{header}\n{text}"
+            self.report_file_read(path)
+            if path not in shown and len(text) > 40 and text in prompt_text:
+                shown[path] = text
+            old = shown.get(path)
+            if old == text:
+                return f"{header} unchanged, its current content is already shown above."
+            if old and len(old) > 40:
+                for message in messages:
+                    message["content"] = message["content"].replace(old, "[older copy removed]")
+            shown[path] = text
+            return f"{header}\n{text}"
+
+        seen_files: set[Path] = set()
+        if write_intent:
+            room = PRELOAD_CHARS
+            for name in expected_files:
+                ok, _, path = validate_safe_path(self.cwd, name, self.explicit_destination)
+                if not ok or path is None or not path.is_file() or path in seen_files:
+                    continue
+                if re.search(rf"(?m)^--- (?:Attached Context|Active Editor)[^\r\n]*{re.escape(path.name)}", prompt_text):
+                    continue
+                readable, text = self._current_text(path)
+                if not readable or len(text) > room:
+                    continue
+                room -= len(text)
+                seen_files.add(path)
+                messages[1]["content"] += "\n\n" + show_file(path, name)
+            if shown:
+                messages[1]["content"] += (
+                    "\n\nThe files above are complete and current. Do not read them again. Unless another file is "
+                    "really needed for this change, answer now with the edits."
+                )
+            messages[1]["content"] += "\n\n" + EDIT_RULES
 
         max_turns = 10
         accumulated_text = ""
@@ -3003,25 +3357,57 @@ class ACPBridgeServer:
         file_edit_notes: List[str] = []
         emitted_note_count = 0
         wrote_file_in_prompt = False
-        seen_files: set[Path] = set()
         self.last_call_meta = {}
         call_timeout = 120 if self.provider == "ollama" else 30
+        cancelled = self.inbox.cancelled if self.inbox else None
+        budget = provider_streaming.prompt_budget_seconds(600.0)
+        prompt_deadline = time.monotonic() + budget
+        tool_retries_left = 2
+        edit_retries_left = 2
+        # Gemini copies a whole function even after being stopped and told not to. It writes one in about 15
+        # seconds and well inside its output limit, so stopping it would only add a second request.
+        small_edits = write_intent and self.provider != "gemini"
+        unresolved: Dict[str, str] = {}
+        syntax_checked: Dict[str, None] = {}
+
+        def call_model() -> ProviderCallResult:
+            remaining = prompt_deadline - time.monotonic()
+            if cancelled is not None and cancelled.is_set():
+                category, summary = "cancelled", "The turn was cancelled"
+            elif remaining < 3:
+                category = "timeout"
+                summary = f"{self.provider.title()} used its whole {int(budget)}s time limit for this task"
+            else:
+                with (
+                    provider_streaming.stream_limits(remaining, cancelled),
+                    provider_streaming.small_edits_only(small_edits),
+                ):
+                    raw = call_provider_messages(
+                        self.provider, self.model, messages, self.env, timeout=max(3, min(call_timeout, int(remaining)))
+                    )
+                return _coerce_provider_result(raw, self.provider, self.model)
+            return ProviderCallResult(
+                error_category=category, error_summary=summary, provider=self.provider, model=self.model
+            )
 
         for turn in range(max_turns):
+            if turn:
+                provider_streaming.start_new_answer()
             think = provider_streaming.Step(
                 "think",
                 "Reading the request" if turn == 0 else f"Continuing (step {turn + 1})",
-                f"{self.provider}/{self.model}",
+                route_label(self.provider, active_model(self.provider, self.model)),
             )
             try:
-                raw_result = call_provider_messages(self.provider, self.model, messages, self.env, timeout=call_timeout)
-                call_res = _coerce_provider_result(raw_result, self.provider, self.model)
+                call_res = call_model()
             except Exception as exc:
                 think.finish("error", _sanitize_error_body(str(exc))[:200])
                 call_error: Optional[Exception] = exc
             else:
                 call_error = None
-                if call_res.error_category is not None:
+                if call_res.error_category == "oversized_edit":
+                    think.finish("done", "Asked for smaller edits")
+                elif call_res.error_category is not None:
                     think.finish("error", (call_res.error_summary or call_res.error_category)[:200])
                 elif _is_token_depleted(call_res.finish_reason):
                     think.finish("error", f"Output limit reached (finish_reason={call_res.finish_reason})")
@@ -3080,7 +3466,10 @@ class ACPBridgeServer:
                     "finish_reason": None,
                     "token_depleted": False,
                 }
-                err_msg = f"{self.provider.title()} API request failed: {summary}\n\nORCHESTRATOR_STATUS: HANDOFF"
+                err_msg = (
+                    f"[PROVIDER_ERROR category={cat} status=0] {self.provider.title()} API request failed: {summary}"
+                    "\n\nORCHESTRATOR_STATUS: HANDOFF"
+                )
                 self.send_update(err_msg)
                 return (accumulated_text + "\n" + err_msg).strip()
 
@@ -3093,6 +3482,18 @@ class ACPBridgeServer:
                 "finish_reason": call_res.finish_reason,
                 "token_depleted": _is_token_depleted(call_res.finish_reason),
             }
+
+            if call_res.error_category == "oversized_edit":
+                # Stopped early, before it could use up the output limit. Asked once; then any size is accepted.
+                small_edits = False
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        f"Your last answer was stopped because {call_res.error_summary}. Nothing was applied. "
+                        "You already have the files, so do not read more. Answer now with small edits: only the lines that change.\n\n" + EDIT_RULES
+                    ),
+                })
+                continue
 
             if call_res.error_category is not None:
                 status_val = call_res.status_code or 0
@@ -3109,7 +3510,7 @@ class ACPBridgeServer:
                 self.last_call_meta["error_category"] = "empty_response"
                 self.last_call_meta["error_summary"] = f"{self.provider.title()} returned no assistant text for model {self.model}"
                 err_msg = (
-                    f"{self.provider.title()} returned no assistant text for model {self.model}; "
+                    f"[PROVIDER_ERROR category=empty_response status=200] {self.provider.title()} returned no assistant text for model {self.model}; "
                     "no file changes were applied.\n\nORCHESTRATOR_STATUS: HANDOFF"
                 )
                 self.send_update(err_msg)
@@ -3162,13 +3563,13 @@ class ACPBridgeServer:
             blind = self._blind_overwrites(response_for_edits, prompt_text, seen_files) if write_intent else []
             if blind and turn < max_turns - 1:
                 seen_files.update(blind)
-                shown = "\n\n".join(f"[CURRENT CONTENT: {p}]:\n{safe_read_file(p)[1]}" for p in blind)
+                current = "\n\n".join(show_file(p, str(p)) for p in blind)
                 messages.append({
                     "role": "user",
                     "content": (
                         "Nothing was written: you tried to replace existing files you had not read. "
                         "Here is their current content. Re-send the full set of edits, using SEARCH/REPLACE "
-                        "blocks for these files and preserving unrelated code.\n\n" + shown
+                        "blocks for these files and preserving unrelated code.\n\n" + current
                     ),
                 })
                 continue
@@ -3182,9 +3583,16 @@ class ACPBridgeServer:
                 failed_edits = [e for e in applied_edits if e.get("status") == "error" or e.get("error")]
                 names = ", ".join(str(e.get("relative_path") or e.get("path")) for e in applied_edits)
                 edit_step.finish("error" if failed_edits else "done", names[:200])
+            failed_now: List[str] = []
             for ed in applied_edits:
                 rel_p = ed.get("relative_path") or ed.get("path")
                 status = ed.get("status")
+                edit_key = str(ed.get("path"))
+                unresolved.pop(edit_key, None)
+                if edit_key.lower().endswith(".py") and status != "error" and not ed.get("error"):
+                    syntax_checked[str(rel_p)] = None
+                    if not ed.get("syntax_ok", True):
+                        unresolved[edit_key] = f"{rel_p} has a syntax error: {ed.get('syntax_error')}"
                 if status == "staged":
                     had_file_edit = True
                     wrote_file_in_prompt = True
@@ -3202,6 +3610,8 @@ class ACPBridgeServer:
                 else:
                     err_msg = ed.get("error") or (ed.get("result", {}).get("error") if isinstance(ed.get("result"), dict) else None) or "Unknown edit failure"
                     file_edit_notes.append(f"> ❌ Error editing `{rel_p}`: {err_msg}\n")
+                    failed_now.append(f"{rel_p}: {err_msg}")
+                    unresolved[edit_key] = f"{rel_p} was not changed: {err_msg}"
 
             if (
                 write_intent
@@ -3232,8 +3642,12 @@ class ACPBridgeServer:
 
             # 2. Parse @@READ:@@, @@LIST:@@, and JSON inspection tool requests
             tool_outputs: List[str] = []
+            edited_now = {Path(str(e["path"])) for e in applied_edits if e.get("path") and not e.get("error")}
+            learned_more = False
+            read_now: set[Path] = set()
             had_inspection_tool = False
-            wants_read = re.findall(r"@@(?:READ|LIST):\s*([^@\r\n]+)@@", raw_resp) + [
+            markers = provider_streaming.INSPECT_MARKER_RE.findall(raw_resp)
+            wants_read = [path for _kind, path in markers] + [
                 str(t.get("path") or t.get("file") or t.get("dir") or t.get("cmd") or t.get("command") or ".")
                 for t in extract_tool_requests(raw_resp)
             ]
@@ -3243,24 +3657,30 @@ class ACPBridgeServer:
                 else None
             )
 
-            for rpath in re.findall(r"@@READ:\s*([^@\r\n]+)@@", raw_resp):
-                val_ok, val_err, full_f = validate_safe_path(self.cwd, rpath.strip(), self.explicit_destination)
-                if not val_ok or full_f is None:
-                    tool_outputs.append(f"[TOOL: read_file '{rpath}'] ERROR: {val_err}")
-                else:
-                    ok_r, r_txt = safe_read_file(full_f)
-                    seen_files.add(full_f)
-                    tool_outputs.append(f"[TOOL: read_file '{rpath}']:\n{r_txt}")
+            def read_for_model(name: str) -> None:
+                nonlocal had_inspection_tool, learned_more
                 had_inspection_tool = True
+                val_ok, val_err, full_f = validate_safe_path(self.cwd, name, self.explicit_destination)
+                if not val_ok or full_f is None:
+                    learned_more = True
+                    tool_outputs.append(f"[TOOL: read_file '{name}'] ERROR: {val_err}")
+                elif full_f not in read_now:
+                    read_now.add(full_f)
+                    seen_files.add(full_f)
+                    learned_more = learned_more or full_f not in edited_now
+                    tool_outputs.append(show_file(full_f, name))
 
-            for lpath in re.findall(r"@@LIST:\s*([^@\r\n]+)@@", raw_resp):
+            for rpath in (path for kind, path in markers if kind == "READ"):
+                read_for_model(rpath.strip())
+
+            for lpath in (path for kind, path in markers if kind == "LIST"):
                 val_ok, val_err, full_d = validate_safe_path(self.cwd, lpath.strip(), self.explicit_destination)
                 if not val_ok or full_d is None:
                     tool_outputs.append(f"[TOOL: list_directory '{lpath}'] ERROR: {val_err}")
                 else:
                     ok_l, list_txt = safe_list_directory(full_d)
                     tool_outputs.append(f"[TOOL: list_directory '{lpath}']:\n{list_txt}")
-                had_inspection_tool = True
+                had_inspection_tool = learned_more = True
 
             for tr in extract_tool_requests(raw_resp):
                 tname = tr.get("tool", "")
@@ -3268,7 +3688,7 @@ class ACPBridgeServer:
                     cmd = tr.get("cmd") or tr.get("command") or ""
                     out_shell = execute_shell_inspection(cmd, self.cwd, self.explicit_destination)
                     tool_outputs.append(f"[TOOL: shell '{cmd}']:\n{out_shell}")
-                    had_inspection_tool = True
+                    had_inspection_tool = learned_more = True
                 elif tname in {"list_directory", "ls", "dir"}:
                     dpath = tr.get("path") or tr.get("dir") or "."
                     val_ok, val_err, full_d = validate_safe_path(self.cwd, dpath, self.explicit_destination)
@@ -3277,17 +3697,9 @@ class ACPBridgeServer:
                     else:
                         ok_l, list_txt = safe_list_directory(full_d)
                         tool_outputs.append(f"[TOOL: list_directory '{dpath}']:\n{list_txt}")
-                    had_inspection_tool = True
+                    had_inspection_tool = learned_more = True
                 elif tname in {"read_file", "read"}:
-                    fpath = tr.get("path") or tr.get("file") or ""
-                    val_ok, val_err, full_f = validate_safe_path(self.cwd, fpath, self.explicit_destination)
-                    if not val_ok or full_f is None:
-                        tool_outputs.append(f"[TOOL: read_file '{fpath}'] ERROR: {val_err}")
-                    else:
-                        ok_r, r_txt = safe_read_file(full_f)
-                        seen_files.add(full_f)
-                        tool_outputs.append(f"[TOOL: read_file '{fpath}']:\n{r_txt}")
-                    had_inspection_tool = True
+                    read_for_model(str(tr.get("path") or tr.get("file") or ""))
 
             if read_step is not None:
                 read_failed = bool(tool_outputs) and all("] ERROR:" in o for o in tool_outputs)
@@ -3295,13 +3707,37 @@ class ACPBridgeServer:
 
             if any(str(e.get("path") or "").lower().endswith(".py") for e in applied_edits):
                 provider_streaming.Step("verify", "Checking Python syntax").finish(
-                    "error" if syntax_errors else "done", "; ".join(syntax_errors)[:200]
+                    "error" if syntax_errors else "done",
+                    "; ".join(syntax_errors)[:200] or ", ".join(p.name for p in sorted(edited_now) if p.suffix == ".py"),
                 )
 
             if len(file_edit_notes) > emitted_note_count:
                 notes_text = "".join(file_edit_notes[emitted_note_count:])
                 emitted_note_count = len(file_edit_notes)
                 self.send_update(notes_text)
+
+            edit_state = (
+                "Your edits to " + ", ".join(sorted(p.name for p in edited_now)) + " are saved"
+                + (" for the user's review" if os.environ.get("ORCHESTRATOR_STAGED_REVIEW") == "1" else "")
+                + " and included in any content shown to you from now on. Do not send them again. "
+                if edited_now else ""
+            )
+
+            # An edit that did not apply changed nothing in that file, so ask for that part again.
+            if failed_now and edit_retries_left and turn < max_turns - 1:
+                edit_retries_left -= 1
+                failed_paths = [Path(str(e["path"])) for e in applied_edits if e.get("status") == "error" or e.get("error")]
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        edit_state + "These files were NOT changed:\n" + "\n".join(failed_now)
+                        + ("\n" + "\n".join(syntax_errors) if syntax_errors else "")
+                        + "\nSend all the edits for the unchanged files again. SEARCH must match the current content exactly.\n\n"
+                        + "\n\n".join(show_file(p, p.name) for p in failed_paths if p.is_file())
+                        + "\n\n" + EDIT_RULES
+                    ),
+                })
+                continue
 
             # 3. Check for syntax errors and trigger auto-healing pass
             if syntax_errors and syntax_fix_attempts < 2 and turn < max_turns - 1:
@@ -3314,9 +3750,15 @@ class ACPBridgeServer:
                 messages.append({"role": "user", "content": heal_prompt})
                 continue
 
-            # 4. If inspection tools were called, feed output to next turn
-            if had_inspection_tool and turn < max_turns - 1:
-                feedback_content = "[TOOL OUTPUT]:\n" + "\n\n".join(tool_outputs)
+            remaining_expected = [
+                f for f in expected_files
+                if not any(Path(f).name.lower() == Path(w).name.lower() or f.lower() in w.lower().replace("\\", "/") for w in self.written_files)
+            ]
+
+            # 4. If inspection tools were called, feed output to next turn. Reading back files that were
+            # just edited adds nothing: the edits are known to have applied and their syntax was checked.
+            if had_inspection_tool and turn < max_turns - 1 and (learned_more or remaining_expected or not edited_now):
+                feedback_content = edit_state + "[TOOL OUTPUT]:\n" + "\n\n".join(tool_outputs)
                 if write_intent and not self.written_files:
                     feedback_content += "\n\nHere is the requested directory/file data. Now apply the required code changes using ### FILE: <path> blocks."
                 else:
@@ -3324,11 +3766,42 @@ class ACPBridgeServer:
                 messages.append({"role": "user", "content": feedback_content})
                 continue
 
+            if (
+                write_intent and not had_inspection_tool and not applied_edits and tool_retries_left
+                and turn < max_turns - 1 and len(raw_resp) < 1500 and _PERMISSION_STALL_RE.search(raw_resp)
+            ):
+                tool_retries_left -= 1
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "You already have permission to read files in the workspace and to propose edits, so do not ask "
+                        "for it. To read a file, write @@READ: relative/path@@ on its own line. Otherwise send the edits now."
+                    ),
+                })
+                continue
+
+            # A tool call that could not be read ran nothing. Ask again, then let another agent try.
+            if not had_inspection_tool and not applied_edits and provider_streaming.has_tool_markup(raw_resp):
+                if tool_retries_left and turn < max_turns - 1:
+                    tool_retries_left -= 1
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "Your tool call was empty or malformed, so nothing was run. Do not use <tool_call> tags. "
+                            "To read a file, write @@READ: relative/path@@ on its own line. To list a folder, write "
+                            "@@LIST: relative/dir@@."
+                            + (" To change a file, use a ### FILE: <path> block." if write_intent else "")
+                        ),
+                    })
+                    continue
+                summary = f"{self.provider.title()} kept sending malformed tool calls, so nothing was run"
+                self.last_call_meta["error_category"] = "malformed_tool_call"
+                self.last_call_meta["error_summary"] = summary
+                err_msg = f"[PROVIDER_ERROR category=malformed_tool_call status=200] {summary}\n\nORCHESTRATOR_STATUS: HANDOFF"
+                self.send_update(err_msg)
+                return (accumulated_text + "\n" + err_msg).strip()
+
             # 5. Multi-turn checklist enforcement across expected target files
-            remaining_expected = [
-                f for f in expected_files
-                if not any(Path(f).name.lower() == Path(w).name.lower() or f.lower() in w.lower().replace("\\", "/") for w in self.written_files)
-            ]
             # A task often names a file only for context, such as a failing test. Ask once per set.
             if write_intent and remaining_expected and remaining_expected != reminded_files and turn < max_turns - 1:
                 reminded_files = remaining_expected
@@ -3336,7 +3809,7 @@ class ACPBridgeServer:
                 done_str = ", ".join(Path(w).name for w in self.written_files) if self.written_files else "none"
                 messages.append({
                     "role": "user",
-                    "content": f"You have updated [{done_str}]. The task also names: [{rem_str}]. If the task requires changes there, proceed with the ### FILE: <path> blocks for those files; if you have not seen a file yet, request it with @@READ: path@@ first. If they need no changes, leave them as they are and finish with a short summary."
+                    "content": edit_state + f"You have updated [{done_str}]. The task also names: [{rem_str}]. If the task requires changes there, proceed with the ### FILE: <path> blocks for those files; if you have not seen a file yet, request it with @@READ: path@@ first. If they need no changes, leave them as they are and finish with a short summary."
                 })
                 continue
 
@@ -3364,8 +3837,15 @@ class ACPBridgeServer:
         if file_edit_notes:
             final_output += "\n\n" + "".join(file_edit_notes)
 
+        checks = ["Not finished: " + problem for problem in unresolved.values()]
+        if syntax_checked and not unresolved:
+            checks.append("Python syntax check passed: " + ", ".join(syntax_checked) + ". Tests were not run.")
+        if checks:
+            self.send_update("\n\n" + "\n".join(checks))
+            final_output += "\n\n" + "\n".join(checks)
+
         if not re.search(r"(?im)^\s*ORCHESTRATOR_STATUS:\s*(?:COMPLETE|HANDOFF|NEEDS_USER)\s*$", final_output):
-            if (write_intent and not wrote_file_in_prompt) or "[FILE WRITE ERROR]" in final_output or "[PERMISSION DENIED]" in final_output:
+            if unresolved or (write_intent and not wrote_file_in_prompt) or "[FILE WRITE ERROR]" in final_output or "[PERMISSION DENIED]" in final_output:
                 final_output += ("\n\nORCHESTRATOR_STATUS: HANDOFF" if self.auto_approve else "\n\nORCHESTRATOR_STATUS: NEEDS_USER")
             else:
                 final_output += "\n\nORCHESTRATOR_STATUS: COMPLETE"
@@ -3373,7 +3853,8 @@ class ACPBridgeServer:
         return final_output
 
     def run(self) -> None:
-        for line in sys.stdin:
+        self.inbox = provider_streaming.AcpInbox(sys.stdin)
+        for line in self.inbox:
             line = line.strip()
             if not line:
                 continue
@@ -3408,7 +3889,7 @@ class ACPBridgeServer:
                 cwd_val = params.get("cwd")
                 if cwd_val:
                     self.cwd = Path(cwd_val)
-                self.session_id = f"sess_{self.provider}_{int(time.time())}"
+                self.session_id = f"sess_{self.provider}_{uuid.uuid4().hex}"
                 self.send_json({
                     "jsonrpc": "2.0",
                     "id": ident,
@@ -3439,6 +3920,11 @@ class ACPBridgeServer:
                 resp_text = self.handle_prompt(text_prompt)
                 if resp_text and self._prompt_update_count == 0:
                     self.send_update(resp_text)
+                elif not self.last_call_meta.get("error_category"):
+                    # Status lines are cut from the shown text, so the verdict has not been sent yet.
+                    verdict = re.findall(r"(?im)^\s*(ORCHESTRATOR_STATUS:\s*\w+)", resp_text)
+                    if verdict:
+                        self.send_update("\n\n" + verdict[-1])
 
                 prompt_result_obj = {
                     "stopReason": "max_tokens" if self.last_call_meta.get("token_depleted") else "end_turn",

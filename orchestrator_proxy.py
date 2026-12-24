@@ -62,6 +62,12 @@ HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8765"))
 
 
+def _attempt_answer(attempt: Dict[str, Any]) -> str:
+    """What the agent said, without provider error banners: an old failure is not an answer."""
+    text = re.sub(r"(?m)^.*\[PROVIDER_ERROR\b[^\r\n]*\r?\n?", "", str(attempt.get("response") or ""))
+    return "" if not re.sub(r"(?im)^\s*ORCHESTRATOR_STATUS:.*$", "", text).strip() else text.strip()
+
+
 def _log_proxy_error(context: str, exc: Optional[BaseException] = None) -> None:
     """Append proxy errors with tracebacks to logs/proxy.log without raising."""
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -1693,10 +1699,13 @@ class OrchestratorProxyHandler(http.server.BaseHTTPRequestHandler):
                 if proc_pid is None or st.get("pid") != proc_pid:
                     st = {}
                 attempts = st.get("attempts", [])
+                terminal = st.get("terminal_failure") if isinstance(st.get("terminal_failure"), dict) else {}
                 has_agent_response = any(
-                    isinstance(a, dict) and str(a.get("response") or "").strip()
+                    isinstance(a, dict) and _attempt_answer(a)
                     for a in attempts
                 )
+                if terminal.get("banner"):
+                    final_blocks.append("\n> ⚠️ " + str(terminal["banner"]).replace("\n", "\n> ") + "\n")
                 if st.get("status") == "needs_user" and st.get("pending_approval") and not payload_data.get("autoApprove") and env.get("ORCHESTRATOR_AUTO_APPROVE") != "1":
                     final_blocks.append(
                         "\n**Approval required:** no unattended action was approved. Use Orchestrator Chat to review and approve one-time actions.\n"
@@ -1723,9 +1732,9 @@ class OrchestratorProxyHandler(http.server.BaseHTTPRequestHandler):
 
                 best_resp = next(
                     (
-                        str(a.get("response"))
+                        _attempt_answer(a)
                         for a in reversed(attempts)
-                        if isinstance(a, dict) and str(a.get("response") or "").strip()
+                        if isinstance(a, dict) and _attempt_answer(a)
                     ),
                     "",
                 )

@@ -463,6 +463,8 @@ def performance_summary(state_dir: Path) -> dict[str, Any]:
     routes = []
     for route, values in sorted(grouped.items()):
         completed = [row for row in values if row.get("outcome") == "complete"]
+        tried = [row for row in values if not str(row.get("outcome") or "").startswith("skipped")]
+        failing = next((n for n, row in enumerate(reversed(tried)) if row.get("outcome") == "complete"), len(tried))
         times = [row["latency_seconds"] for row in values if isinstance(row.get("latency_seconds"), (int, float))]
         exact = [row["exact_tokens"] for row in values if isinstance(row.get("exact_tokens"), int)]
         estimated = [row["estimated_tokens"] for row in values if isinstance(row.get("estimated_tokens"), int)]
@@ -470,6 +472,8 @@ def performance_summary(state_dir: Path) -> dict[str, Any]:
             "route": route,
             "attempts": len(values),
             "successes": len(completed),
+            "consecutive_failures": failing,
+            "last_attempt_at": str(tried[-1].get("finished_at") or "") if tried else "",
             "success_rate": round(len(completed) / len(values), 3),
             "mean_latency_seconds": round(sum(times) / len(times), 3) if times else None,
             "exact_tokens_reported": sum(exact) if exact else None,

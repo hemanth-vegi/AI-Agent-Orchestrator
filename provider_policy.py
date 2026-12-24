@@ -49,7 +49,6 @@ APPROVED_FREE_MODELS: dict[str, frozenset[str]] = {
         "inclusionai/ling-3.0-flash:free",
     }),
     "gemini": frozenset({
-        "gemini-helium",
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
@@ -86,6 +85,8 @@ APPROVED_FREE_MODELS: dict[str, frozenset[str]] = {
         "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     }),
     "nvidia": frozenset({
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
         "nvidia/nemotron-3-ultra-550b-a55b",
         "meta/llama-3.3-70b-instruct",
         "qwen/qwen2.5-coder-32b-instruct",
@@ -96,10 +97,45 @@ APPROVED_FREE_MODELS: dict[str, frozenset[str]] = {
 }
 
 
+# Free tiers that refuse a request once this many tokens (input and output) were used in a minute.
+TOKENS_PER_MINUTE: dict[str, int] = {"groq": 8000}
+
+
 # Explicit evaluation-only catalogue retained for compatibility with existing callers
 EVALUATION_ONLY_MODELS: dict[str, frozenset[str]] = {
-    "nvidia": frozenset({"nvidia/nemotron-3-ultra-550b-a55b"}),
+    "nvidia": frozenset({
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+    }),
 }
+
+
+# Providers whose own model IDs contain a namespace, e.g. "openrouter/free" or "nvidia/nemotron-...".
+_NAMESPACED_PROVIDERS: frozenset[str] = frozenset({"openrouter", "nvidia", "groq"})
+
+
+def normalize_model_id(provider: str, model: str) -> str:
+    """Return the ID the provider's API expects, without extra copies of the provider prefix.
+
+    "openrouter/openrouter/free" becomes "openrouter/free", which is a complete ID and stays as it is.
+    """
+    prefix = str(provider or "").strip().lower() + "/"
+    clean = str(model or "").strip()
+    while len(prefix) > 1 and clean.lower().startswith(prefix):
+        rest = clean[len(prefix):]
+        if not rest or (prefix[:-1] in _NAMESPACED_PROVIDERS and "/" not in rest):
+            break
+        clean = rest
+    return clean
+
+
+def route_label(provider: str, model: str) -> str:
+    """Name a route for people as provider/model, never repeating the provider."""
+    clean_provider = str(provider or "").strip()
+    clean_model = normalize_model_id(clean_provider, model)
+    if not clean_provider or clean_model.lower().startswith(clean_provider.lower() + "/"):
+        return clean_model
+    return f"{clean_provider}/{clean_model}"
 
 
 @dataclass(frozen=True)
@@ -274,6 +310,8 @@ def parse_canonical_cline_route(
     if not final_mod:
         return CanonicalClineRoute("", "", valid=False, error="Missing model: neither command arguments nor agent configuration specifies a model")
 
+    final_mod = normalize_model_id(final_prov, final_mod)
+
     # Explicit restriction for openai-compatible runtime provider:
     # Must map to cloudflare with exact model @cf/zai-org/glm-4.7-flash
     if final_prov == "openai-compatible":
@@ -342,7 +380,7 @@ def _route_identity(agent: Mapping[str, Any]) -> tuple[str, str]:
             provider = "github"
         elif "kiro" in name:
             provider = "kiro"
-    return provider, model.strip()
+    return provider, normalize_model_id(provider, model)
 
 
 def _cached_model_metadata(provider: str, model: str, catalog: Mapping[str, Any] | None = None) -> Mapping[str, Any] | None:
@@ -579,7 +617,7 @@ def authorize_model_request(
 ) -> Eligibility:
     """Common last-line check used immediately before every cloud inference POST."""
     clean_provider = provider.strip().lower()
-    clean_model = model.strip()
+    clean_model = normalize_model_id(clean_provider, model)
     if clean_provider == "openrouter" and clean_model.lower().endswith(":free"):
         catalog_verified = True
     route: dict[str, Any] = {"provider": clean_provider, "model": clean_model, "type": "provider_api", "zero_cost_only": True}

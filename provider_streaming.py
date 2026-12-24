@@ -13,13 +13,21 @@ import re
 import sys
 import threading
 import time
+import queue
 import urllib.error
+from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+
+from provider_policy import route_label
 
 DeltaCallback = Callable[[str, bool], None]
 EventSink = Callable[[Dict[str, Any]], None]
 
 TELEMETRY_UPDATE_KIND = "orchestrator_telemetry"
+FILE_READ_UPDATE_KIND = "orchestrator_file_read"
+MAX_STREAM_SECONDS = 60.0
+# An answer that is still being written may pass that limit, for as long as its text keeps coming.
+WRITING_GRACE_SECONDS = 20.0
 STREAM_EMIT_SECONDS = 0.4
 STREAM_EMIT_TOKENS = 60
 DELTA_FLUSH_SECONDS = 0.1
@@ -43,6 +51,81 @@ class StreamHTTPError(urllib.error.HTTPError):
     """An error object delivered inside a stream whose HTTP status was 200."""
 
 
+class StreamDeadlineError(TimeoutError):
+    """The stream was still open when its total time ran out."""
+
+
+class OversizedEditError(TimeoutError):
+    """The model started to copy a large part of a file into one SEARCH block."""
+
+
+class RepeatedOutputError(TimeoutError):
+    """The model is writing the same text over and over, so waiting longer gives nothing."""
+
+
+class StreamCancelledError(TimeoutError):
+    """The client cancelled the turn while the stream was open."""
+
+
+_limits = threading.local()
+
+
+@contextmanager
+def stream_limits(
+    seconds: float, cancelled: Optional[threading.Event] = None, *, extend_while_writing: bool = False
+) -> Iterator[None]:
+    """Cap the total time of streams read in this thread; an outer, shorter limit still applies.
+
+    A socket timeout only bounds the gap between reads, so keep-alive lines or slow reasoning
+    output could otherwise hold a turn open for ever.
+    """
+    old = (getattr(_limits, "deadline", None), getattr(_limits, "cancelled", None), getattr(_limits, "soft", None))
+    deadline = _clock() + max(0.0, seconds)
+    if extend_while_writing:
+        _limits.soft = deadline
+    else:
+        _limits.deadline = deadline if old[0] is None else min(old[0], deadline)
+    _limits.cancelled = cancelled or old[1]
+    try:
+        yield
+    finally:
+        _limits.deadline, _limits.cancelled, _limits.soft = old
+
+
+# A SEARCH block needs the changed lines and a little context. A copied function takes thousands of
+# tokens to send twice, which is what runs into output limits and time limits.
+MAX_SEARCH_LINES = 80
+
+
+@contextmanager
+def small_edits_only(active: bool = True) -> Iterator[None]:
+    """Stop a stream in this thread as soon as one SEARCH block passes MAX_SEARCH_LINES."""
+    old = getattr(_limits, "small_edits", False)
+    _limits.small_edits = active
+    try:
+        yield
+    finally:
+        _limits.small_edits = old
+
+
+def note_answer_text() -> None:
+    """Answer text arrived, so the current call may go on a little longer."""
+    soft = getattr(_limits, "soft", None)
+    if soft is not None:
+        _limits.soft = max(soft, _clock() + WRITING_GRACE_SECONDS)
+
+
+def check_stream_limits() -> None:
+    cancelled = getattr(_limits, "cancelled", None)
+    if cancelled is not None and cancelled.is_set():
+        raise StreamCancelledError("the turn was cancelled")
+    now = _clock()
+    if any(limit is not None and now >= limit for limit in (
+        getattr(_limits, "deadline", None), getattr(_limits, "soft", None),
+    )):
+        raise StreamDeadlineError("the answer was still incomplete when its time limit was reached")
+
+
 def _no_delta(_text: str, _visible: bool) -> None:
     return None
 
@@ -53,6 +136,7 @@ def _iter_lines(resp: Any) -> Iterator[str]:
             raw = resp.readline()
             if not raw:
                 return
+            check_stream_limits()
             yield raw.decode("utf-8", errors="replace").rstrip("\r\n")
     else:
         yield from resp.read().decode("utf-8", errors="replace").splitlines()
@@ -324,13 +408,16 @@ class CallTelemetry:
         self.output_chars = 0
         self._pending: List[str] = []
         self._pending_chars = 0
+        self._loop_checked = 0
+        self._answer = ""
         self._sent_text = False
         self._last_flush = self._last_usage = _clock()
         self._last_tokens = -1
         self._closed = False
         if _failed_route is not None and _failed_route != (provider, model):
-            old = "/".join(_failed_route)
-            Step("failover", f"Switched to {provider}/{model}", f"{old} failed").finish()
+            Step(
+                "failover", f"Switched to {route_label(provider, model)}", f"{route_label(*_failed_route)} failed"
+            ).finish()
         _failed_route = None
         self._usage("preflight", self.input_tokens, 0, self.input_tokens, True)
 
@@ -355,6 +442,22 @@ class CallTelemetry:
         now = _clock()
         self.output_chars += len(text)
         if visible:
+            note_answer_text()
+            self._answer += text
+            if len(self._answer) - self._loop_checked >= 1000:
+                self._loop_checked = len(self._answer)
+                # Only text that repeats without any difference counts. Similar edits to similar code are normal.
+                tail = self._answer[-200:]
+                period = len(self._answer) - 200 - self._answer.rfind(tail, 0, -1)
+                if len(set(tail)) > 8 and period <= len(self._answer) // 4 and (
+                    self._answer[-4 * period:] == self._answer[-period:] * 4
+                ):
+                    raise RepeatedOutputError("it kept repeating the same text")
+            if getattr(_limits, "small_edits", False):
+                start = self._answer.rfind("<<<<<<< SEARCH")
+                block = self._answer[start:] if start >= 0 else ""
+                if "\n=======" not in block and block.count("\n") > MAX_SEARCH_LINES:
+                    raise OversizedEditError(f"one SEARCH block passed {MAX_SEARCH_LINES} lines")
             self._pending.append(text)
             self._pending_chars += len(text)
             if self._pending_chars >= DELTA_FLUSH_CHARS or now - self._last_flush >= DELTA_FLUSH_SECONDS:
@@ -392,7 +495,127 @@ class CallTelemetry:
             _failed_route = (self.provider, self.model)
 
 
+def start_new_answer() -> None:
+    """The text shown so far was a working step, so the UI moves it out of the answer."""
+    emit({"type": "answer_reset"})
+
+
+# ---------------------------------------------------------------- agent text
+
+
+# Quoted code comes first so that it is matched, and kept, before anything inside it can be. The chat
+# panel applies the same rules to text that is still streaming: TOOL_MARKUP in liveTurn.ts.
+_TOOL_MARKUP_RE = re.compile(
+    r"(```[\s\S]*?(?:```|$)|`[^`\n]*`)"
+    r"|<tool_call>(?:(?!<tool_call>)[\s\S])*?</tool_call>"
+    r"|<tool_call>(?:(?!\n\s*\n|<tool_call>|```)[\s\S])*"
+    r"|<(?:arg_key|arg_value)>[^<]*</(?:arg_key|arg_value)>"
+    r"|</?(?:tool_call|tool_response|arg_key|arg_value|function(?:=[^>\n]*)?|parameter(?:=[^>\n]*)?)>",
+    re.IGNORECASE,
+)
+_TOOL_CALL_OPEN_RE = re.compile(r"(?:```[\s\S]*?(?:```|$)|`[^`\n]*`)|(<tool_call>|<function=)", re.IGNORECASE)
+
+
+def strip_tool_markup(text: str) -> str:
+    """Remove raw tool-call tags that a model printed as text; quoted code is kept as it is."""
+    return _TOOL_MARKUP_RE.sub(lambda m: m.group(1) or "", text or "")
+
+
+def has_tool_markup(text: str) -> bool:
+    """True when the model tried to call a tool in text, or printed nothing but parts of a call."""
+    if any(m.group(1) for m in _TOOL_CALL_OPEN_RE.finditer(text or "")):
+        return True
+    stripped = strip_tool_markup(text)
+    return stripped != (text or "") and not stripped.strip()
+
+
+def parse_text_tool_calls(text: str, known: Iterable[str]) -> List[Dict[str, Any]]:
+    """Tool calls that a small model printed as JSON text instead of calling the tool."""
+    names = set(known)
+    body = re.sub(r"(?i)</?tool_call>", "", text or "")
+    body = re.sub(r"(?im)^\s*(?:```[\w-]*|ORCHESTRATOR_STATUS:.*)\s*$", "", body).strip()
+    decoder = json.JSONDecoder()
+    calls: List[Dict[str, Any]] = []
+    while body:
+        try:
+            value, end = decoder.raw_decode(body)
+        except json.JSONDecodeError:
+            return []
+        for item in value if isinstance(value, list) else [value]:
+            args = item.get("arguments", item.get("parameters")) if isinstance(item, dict) else None
+            if not isinstance(args, dict) or item.get("name") not in names:
+                return []
+            calls.append({"function": {"name": item["name"], "arguments": args}})
+        body = body[end:].lstrip(" \t\r\n,;")
+    return calls
+
+
+# Models often leave out the closing @@ or end a marker like a tag, so ">" and the end of the line close it too.
+INSPECT_MARKER_RE = re.compile(r"(?m)@@(READ|LIST):[ \t]*([^@\r\n<>]+?)[ \t]*(?:@@|>|\r?$)")
+
+
+def is_empty_agent_text(text: str) -> bool:
+    """True when nothing is left once status lines and unexecuted tool requests are taken out."""
+    text = strip_tool_markup(INSPECT_MARKER_RE.sub("", text or ""))
+    body = re.sub(r"(?im)^\s*(?:```[\w-]*|</?tool_call>|[*`_]*ORCHESTRATOR_STATUS\b.*)\s*$", "", text or "").strip()
+    decoder = json.JSONDecoder()
+    while body:
+        try:
+            value, end = decoder.raw_decode(body)
+        except json.JSONDecodeError:
+            return False
+        items = value if isinstance(value, list) else [value]
+        if not all(
+            isinstance(i, dict) and ("tool" in i or ("name" in i and ("arguments" in i or "parameters" in i)))
+            for i in items
+        ):
+            return False
+        body = body[end:].lstrip(" \t\r\n,;")
+    return True
+
+
 # ---------------------------------------------------------------- lifetime
+
+
+class AcpInbox:
+    """Reads JSON-RPC lines on a thread, so session/cancel is seen while a prompt is still running."""
+
+    def __init__(self, stream: Iterable[str]):
+        self.cancelled = threading.Event()
+        self._lines: "queue.Queue[Optional[str]]" = queue.Queue()
+        threading.Thread(target=self._pump, args=(stream,), name="acp-inbox", daemon=True).start()
+
+    def _pump(self, stream: Iterable[str]) -> None:
+        try:
+            for line in stream:
+                try:
+                    method = json.loads(line).get("method")
+                except (ValueError, AttributeError):
+                    method = None
+                if method == "session/cancel":
+                    self.cancelled.set()
+                    continue
+                if method == "session/prompt":
+                    self.cancelled.clear()
+                self._lines.put(line)
+        finally:
+            self._lines.put(None)
+
+    def __iter__(self) -> Iterator[str]:
+        while True:
+            line = self._lines.get()
+            if line is None:
+                self._lines.put(None)
+                return
+            yield line
+
+
+def prompt_budget_seconds(default: float) -> float:
+    """Total time for one session/prompt, set a little below the client's own limit."""
+    try:
+        return max(5.0, float(os.environ.get("ORCHESTRATOR_PROMPT_BUDGET_SECONDS", "")))
+    except ValueError:
+        return default
 
 
 def exit_when_parent_dies() -> None:

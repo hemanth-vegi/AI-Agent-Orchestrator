@@ -179,7 +179,7 @@ All configuration is managed via environment variables (or `.env` file):
 | `HOST` | `127.0.0.1` | Proxy bind host (`0.0.0.0` for Docker) |
 | `PORT` | `8765` | Proxy HTTP port |
 | `OPENROUTER_API_KEY` | *(empty)* | Key for OpenRouter (`openrouter/free`, `nemotron`) |
-| `GROQ_API_KEY` | *(empty)* | Key for Groq (`llama-3.3-70b-versatile`, `qwen3.8-27b`) |
+| `GROQ_API_KEY` | *(empty)* | Key for Groq (`openai/gpt-oss-120b`) |
 | `GEMINI_API_KEY` | *(empty)* | Key for Google Gemini (`gemini-flash-latest`) |
 | `COHERE_API_KEY` | *(empty)* | Key for Cohere (`command-r`) |
 | `CLOUDFLARE_API_TOKEN` | *(empty)* | Token for Cloudflare Workers AI |

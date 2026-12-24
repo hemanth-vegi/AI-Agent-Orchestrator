@@ -29,6 +29,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -325,6 +326,14 @@ def safe_list_directory(path: Path, max_entries: int = 100) -> Tuple[bool, str]:
 READ_ONLY_TOOL_NAMES = {"read_file", "list_directory"}
 
 
+def _asks_for_edits(prompt: str) -> bool:
+    try:
+        import acp_provider_bridge as bridge  # imports this module, so it cannot be loaded at the top
+    except ImportError:
+        return False
+    return bridge._is_write_intent(prompt, bridge._prompt_task_text(prompt))
+
+
 class OllamaCodingAgent:
     """Autonomous tool-calling Ollama coding agent with ACP interface."""
 
@@ -350,6 +359,9 @@ class OllamaCodingAgent:
         self.written_files: List[str] = []
         self.staged_review = os.environ.get("ORCHESTRATOR_STAGED_REVIEW") == "1"
         self.staged_files: Dict[str, str] = {}
+        self.inbox: Optional[provider_streaming.AcpInbox] = None
+        self.last_error: Dict[str, Any] = {}
+        self.sent_text = ""
 
         # Enforce OLLAMA_NO_CLOUD
         os.environ["OLLAMA_NO_CLOUD"] = "1"
@@ -397,8 +409,10 @@ class OllamaCodingAgent:
         sys.stdout.flush()
 
     def send_update(self, text: str) -> None:
+        text = provider_streaming.strip_tool_markup(text)
         if not self.session_id or not text:
             return
+        self.sent_text += text
         msg = {
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -449,7 +463,7 @@ class OllamaCodingAgent:
         self.send_json(msg)
 
         # Wait for reply line matching id
-        for line in sys.stdin:
+        for line in self.inbox or sys.stdin:
             line = line.strip()
             if not line:
                 continue
@@ -496,6 +510,7 @@ class OllamaCodingAgent:
         )
         telemetry = provider_streaming.CallTelemetry("ollama", self.model, messages)
         try:
+            provider_streaming.check_stream_limits()
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 data = provider_streaming.read_ollama_stream(resp, telemetry.on_delta)
         except Exception as exc:
@@ -504,7 +519,38 @@ class OllamaCodingAgent:
         telemetry.finish(data, str(data["message"].get("content") or ""))
         return data
 
+    def report_file_read(self, path: Path) -> None:
+        """Tell the orchestrator which file was read, so a later agent does not have to start over."""
+        if self.session_id:
+            self.send_json({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": self.session_id,
+                    "update": {"sessionUpdate": provider_streaming.FILE_READ_UPDATE_KIND, "path": str(path)},
+                },
+            })
+
     def handle_prompt(self, task_prompt: str) -> str:
+        """Run one turn inside its time limit, and report a turn that produced nothing."""
+        self.last_error = {}
+        cancelled = self.inbox.cancelled if self.inbox else None
+        budget = provider_streaming.prompt_budget_seconds(900.0)
+        with provider_streaming.stream_limits(budget, cancelled):
+            text = self._run_turns(task_prompt)
+        if self.written_files or self.user_denied or self.last_error:
+            return text
+        if provider_streaming.is_empty_agent_text(text):
+            summary = f"EMPTY_RESPONSE: {self.model} returned no usable answer and made no file edits"
+            self.last_error = {"errorCategory": "empty_response", "errorSummary": summary}
+            return f"[PROVIDER_ERROR category=empty_response status=200] {summary}\n\nORCHESTRATOR_STATUS: HANDOFF"
+        if not self.read_only and _asks_for_edits(task_prompt):
+            text = re.sub(r"(?im)^\s*ORCHESTRATOR_STATUS:\s*COMPLETE[^\r\n]*$", "", text).strip()
+            if not re.search(r"(?im)^\s*ORCHESTRATOR_STATUS:", text):
+                text += "\n\nNo file was changed.\n\nORCHESTRATOR_STATUS: HANDOFF"
+        return text
+
+    def _run_turns(self, task_prompt: str) -> str:
         """Runs the autonomous coding agent tool loop until completion or user denial."""
         system_instruction = (
             "You are an expert autonomous coding agent in the AI Agent Orchestrator.\n"
@@ -587,14 +633,23 @@ class OllamaCodingAgent:
             think = provider_streaming.Step(
                 "think",
                 "Reading the request" if turn == 0 else f"Continuing (step {turn + 1})",
-                f"ollama/{self.model}",
+                provider_streaming.route_label("ollama", self.model),
             )
             try:
                 bounded_messages = _trim_messages_for_vram(messages, max_chars=12000)
                 data = self.call_ollama_chat(bounded_messages, tools=tools)
             except Exception as exc:
                 think.finish("error", str(exc)[:200])
-                err_msg = f"\n[LOCAL OLLAMA ERROR]: {exc}\n\nORCHESTRATOR_STATUS: HANDOFF"
+                category = (
+                    "cancelled" if isinstance(exc, provider_streaming.StreamCancelledError)
+                    else "timeout" if isinstance(getattr(exc, "reason", exc), TimeoutError)
+                    else "request_failed"
+                )
+                self.last_error = {"errorCategory": category, "errorSummary": f"Ollama {self.model}: {exc}"[:400]}
+                err_msg = (
+                    f"\n[PROVIDER_ERROR category={category} status=0] [LOCAL OLLAMA ERROR]: {exc}"
+                    "\n\nORCHESTRATOR_STATUS: HANDOFF"
+                )
                 self.send_update(err_msg)
                 return accumulated_text + err_msg
 
@@ -602,6 +657,14 @@ class OllamaCodingAgent:
             msg = data.get("message") or {}
             content = msg.get("content") or ""
             tool_calls = msg.get("tool_calls") or []
+
+            if content and not tool_calls:
+                tool_calls = provider_streaming.parse_text_tool_calls(
+                    content, [t["function"]["name"] for t in tools]
+                )
+                if tool_calls:
+                    msg = {"role": "assistant", "content": "", "tool_calls": tool_calls}
+                    content = ""
 
             if content:
                 accumulated_text += content + "\n"
@@ -843,6 +906,8 @@ class OllamaCodingAgent:
                     else:
                         r_ok, r_content = self._read_current_or_staged(resolved) if self.staged_review else safe_read_file(resolved)
                         tool_result_content = r_content if r_ok else f"Error: {r_content}"
+                        if r_ok:
+                            self.report_file_read(resolved)
 
                 elif fn_name == "list_directory":
                     p_str = fn_args.get("path", ".")
@@ -883,7 +948,8 @@ class OllamaCodingAgent:
 
     def run_acp_server(self) -> None:
         """Runs the ACP stdio JSON-RPC loop."""
-        for line in sys.stdin:
+        self.inbox = provider_streaming.AcpInbox(sys.stdin)
+        for line in self.inbox:
             line = line.strip()
             if not line:
                 continue
@@ -918,7 +984,7 @@ class OllamaCodingAgent:
                 cwd_val = params.get("cwd")
                 if cwd_val:
                     self.cwd = Path(cwd_val).resolve()
-                self.session_id = f"sess_ollama_{int(time.time())}"
+                self.session_id = f"sess_ollama_{uuid.uuid4().hex}"
                 self.send_json({
                     "jsonrpc": "2.0",
                     "id": ident,
@@ -945,12 +1011,20 @@ class OllamaCodingAgent:
                     elif isinstance(part, str):
                         text_prompt += part
 
+                self.sent_text = ""
                 resp_text = self.handle_prompt(text_prompt)
+                status_re = r"(?im)^\s*ORCHESTRATOR_STATUS:\s*\w+"
+                final_status = re.findall(status_re, resp_text)[-1:]
+                if self.last_error.get("errorCategory") == "empty_response":
+                    self.send_update("\n" + resp_text)
+                elif final_status and re.findall(status_re, self.sent_text)[-1:] != final_status:
+                    # The verdict is added after the model's own text, so it has not been sent yet.
+                    self.send_update("\n\n" + resp_text[resp_text.rindex(final_status[0].strip()):])
 
                 self.send_json({
                     "jsonrpc": "2.0",
                     "id": ident,
-                    "result": {"stopReason": "end_turn"},
+                    "result": {"stopReason": "end_turn", **self.last_error},
                 })
 
             else:

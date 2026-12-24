@@ -18,6 +18,31 @@ export function formatProviderName(provider: string): string {
   return PROVIDER_NAMES[raw.toLowerCase()] ?? (raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : "");
 }
 
+/**
+ * Raw tool-call tags that a model printed as text. Quoted code is matched first and kept. This is
+ * the same rule as _TOOL_MARKUP_RE in provider_streaming.py.
+ */
+export const TOOL_MARKUP = new RegExp(
+  "(\\x60{3}[\\s\\S]*?(?:\\x60{3}|$)|\\x60[^\\x60\\n]*\\x60)" +
+    "|<tool_call>(?:(?!<tool_call>)[\\s\\S])*?</tool_call>" +
+    "|<tool_call>(?:(?!\\n\\s*\\n|<tool_call>|\\x60{3})[\\s\\S])*" +
+    "|<(?:arg_key|arg_value)>[^<]*</(?:arg_key|arg_value)>" +
+    "|</?(?:tool_call|tool_response|arg_key|arg_value|function(?:=[^>\\n]*)?|parameter(?:=[^>\\n]*)?)>",
+  "gi",
+);
+
+export function stripToolMarkup(text: string): string {
+  return text.replace(TOOL_MARKUP, (_match, quoted) => quoted || "");
+}
+
+/** Name a route as provider/model without repeating a provider the model ID already starts with. */
+export function routeLabel(provider: string, model: string): string {
+  const prefix = `${provider}/`;
+  let id = model;
+  while (provider && id.toLowerCase().startsWith((prefix + prefix).toLowerCase())) id = id.slice(prefix.length);
+  return !provider || id.toLowerCase().startsWith(prefix.toLowerCase()) ? id : prefix + id;
+}
+
 // ---------------------------------------------------------------- token counters
 
 export interface TokenCount {
@@ -114,6 +139,22 @@ function baseNames(detail: string): string {
   return names.length > 2 ? `${names[0]} +${names.length - 1} more` : names.join(", ");
 }
 
+/** "openrouter/free" is one model ID, so it keeps its first half. */
+export function shortModelName(provider: string, model: string): string {
+  return provider.toLowerCase() === "openrouter" && !model.includes("/") ? `${provider}/${model}` : model;
+}
+
+const MAX_DRAFT_CHARS = 4000;
+
+/** Moves text that is not part of the answer under the step that wrote it. */
+export function attachDraft(steps: ActivityStep[], draft: string): ActivityStep[] {
+  if (!draft.trim()) return steps;
+  const index = steps.map((step) => step.kind).lastIndexOf("thinking");
+  if (index < 0) return steps;
+  const text = draft.length > MAX_DRAFT_CHARS ? `${draft.slice(0, MAX_DRAFT_CHARS)}\n… (shortened)` : draft;
+  return steps.map((step, i) => (i === index ? { ...step, outputPreview: text } : step));
+}
+
 /** Turns a backend agent_step into the wording and status shown in the activity card. */
 export function describeAgentStep(event: {
   kind: string;
@@ -131,7 +172,7 @@ export function describeAgentStep(event: {
       return {
         kind: "route",
         label: routed ? `Routed to ${formatProviderName(provider)}` : label,
-        detail: routed ? model.join("/") : detail,
+        detail: routed ? shortModelName(provider, model.join("/")) : detail,
         status: "done",
       };
     }

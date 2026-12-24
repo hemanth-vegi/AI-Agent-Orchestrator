@@ -3,12 +3,16 @@ import { test } from "node:test";
 import type { ActivityStep, TokenUsageEvent } from "../src/chatBackend";
 import {
   addFailoverStep,
+  attachDraft,
   addProviderErrorStep,
   closeSteps,
   describeAgentStep,
   describeTarget,
   mergeActivityStep,
+  routeLabel,
+  shortModelName,
   STARTING_STEP_ID,
+  stripToolMarkup,
   TokenMeter,
 } from "../src/liveTurn";
 
@@ -111,4 +115,29 @@ test("describeTarget turns the bracketed summaries into short rows", () => {
   assert.equal(describeTarget("[FILE MODIFIED AND READ BACK]: C:\\code\\a.py (12 bytes; SHA-256 ab)")?.label, "Verified a.py");
   assert.equal(describeTarget("[FILE NOT VERIFIED]: C:\\code\\a.py — unchanged")?.status, "warning");
   assert.equal(describeTarget("[WORKSPACE PATH]: C:\\code (No specific file was verified)"), undefined);
+});
+
+test("routeLabel names the provider once", () => {
+  assert.equal(routeLabel("openrouter", "openrouter/free"), "openrouter/free");
+  assert.equal(routeLabel("openrouter", "openrouter/openrouter/free"), "openrouter/free");
+  assert.equal(routeLabel("openrouter", "nvidia/x:free"), "openrouter/nvidia/x:free");
+  assert.equal(routeLabel("ollama", "vega:latest"), "ollama/vega:latest");
+  assert.equal(routeLabel("", "vega:latest"), "vega:latest");
+});
+
+test("stripToolMarkup removes raw tool-call tags and keeps quoted code", () => {
+  assert.equal(stripToolMarkup("I'll start.<tool_call>\n\n</arg_value></tool_call>"), "I'll start.");
+  assert.equal(stripToolMarkup("A<tool_call>\n<function=read>\n</function>"), "A");
+  assert.equal(stripToolMarkup("A</arg_value> B"), "A B");
+  assert.equal(stripToolMarkup("Lost.<tool_call>read\n\nNext part."), "Lost.\n\nNext part.");
+  const quoted = "Remove `<tool_call>` here:\n```xml\n<tool_call>x</tool_call>\n```\nif a < b";
+  assert.equal(stripToolMarkup(quoted), quoted);
+});
+
+test("a draft goes under the step that wrote it, and openrouter/free keeps its full name", () => {
+  const steps = [step("a", "thinking", "Reading the request", "error"), step("b", "failover", "A -> B", "warning")];
+  assert.equal(attachDraft(steps, "half an answer")[0].outputPreview, "half an answer");
+  assert.equal(attachDraft(steps, "  "), steps);
+  assert.equal(shortModelName("openrouter", "free"), "openrouter/free");
+  assert.equal(shortModelName("groq", "openai/gpt-oss-120b"), "openai/gpt-oss-120b");
 });

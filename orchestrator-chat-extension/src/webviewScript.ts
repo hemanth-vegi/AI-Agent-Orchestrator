@@ -1,4 +1,4 @@
-import { PROVIDER_NAMES } from "./liveTurn";
+import { PROVIDER_NAMES, TOOL_MARKUP } from "./liveTurn";
 
 /**
  * The chat panel's script. String.raw keeps every backslash as written, so escapes reach the
@@ -360,7 +360,7 @@ const SCRIPT = String.raw`
         return;
       }
       const model = String(activeModel.model || "");
-      telemetryModelPill.textContent = [providerName(activeModel.provider), model.split("/").pop()].filter(Boolean).join(" · ");
+      telemetryModelPill.textContent = [providerName(activeModel.provider), model === "openrouter/free" ? model : model.split("/").pop()].filter(Boolean).join(" · ");
       telemetryModelPill.title = [activeModel.label, activeModel.provider, model].filter(Boolean).join(" / ");
     }
 
@@ -1066,7 +1066,7 @@ const SCRIPT = String.raw`
       row.appendChild(main);
       if (step.outputPreview) {
         const preview = make("details", "activity-step-output");
-        preview.append(make("summary", "", "Output"), make("pre", "", step.outputPreview));
+        preview.append(make("summary", "", step.kind === "thinking" ? "Draft" : "Output"), make("pre", "", step.outputPreview));
         row.appendChild(preview);
       }
     }
@@ -1179,15 +1179,17 @@ const SCRIPT = String.raw`
     // Raw model text can still carry the markers that the backend later removes.
     function cleanPreview(text) {
       return text
+        .replace(TOOL_MARKUP, function(match, quoted) { return quoted || ""; })
+        .replace(/<\/?[a-z_]{0,14}(?:=[^>\n]*)?$/i, "")
         .replace(/^\s*ORCHESTRATOR_STATUS:.*$/gim, "")
-        .replace(/@@(?:READ|LIST):[^@\r\n]*@@/g, "");
+        .replace(/@@(?:READ|LIST):[^@\r\n]*(?:@@|$)/gm, "");
     }
 
     function renderLive() {
       frame = 0;
       if (!live) return;
       const follow = isAtBottom();
-      live.render(live.text + cleanPreview(live.preview));
+      live.render(cleanPreview(live.text + live.preview));
       if (follow) scrollToEnd();
     }
 
@@ -1567,6 +1569,13 @@ const SCRIPT = String.raw`
       streamChunk: function(m) { handleStreamChunk(m.text); },
       streamPreview: function(m) { handleStreamPreview(m.text); },
       streamPreviewReset: function() { if (live) live.preview = ""; },
+      streamReset: function() {
+        if (!live) return;
+        live.text = "";
+        live.preview = "";
+        renderLive();
+        updateLiveSteps(live.steps);
+      },
       streamEnd: handleStreamEnd,
       filesChanged: function(m) {
         const last = live ? live.article : messages.lastElementChild;
@@ -1619,4 +1628,5 @@ const SCRIPT = String.raw`
 `;
 
 export const WEBVIEW_SCRIPT = `
-    const PROVIDER_NAMES = ${JSON.stringify(PROVIDER_NAMES)};${SCRIPT}`;
+    const PROVIDER_NAMES = ${JSON.stringify(PROVIDER_NAMES)};
+    const TOOL_MARKUP = new RegExp(${JSON.stringify(TOOL_MARKUP.source)}, "gi");${SCRIPT}`;

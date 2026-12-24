@@ -24,6 +24,9 @@ def isolated_live_state(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(orchestrator, "STATE_DIR", root)
     monkeypatch.setattr(orchestrator, "LOG_DIR", root / "logs")
     acp_provider_bridge._STREAM_LADDER_START.clear()
+    acp_provider_bridge._NVIDIA_UNAVAILABLE.clear()
+    acp_provider_bridge._PINNED_MODELS.clear()
+    acp_provider_bridge._GROQ_RECENT.clear()
     yield
     provider_streaming.set_sink(None)
 

@@ -50,8 +50,11 @@ def test_simple_prompt_stays_under_1500_tokens(monkeypatch, workspace, task):
     prompt = orchestrator.compose_prompt(task, [], snapshot, workspace, original_task=task)
     _, calls, _, _ = bridge_messages(monkeypatch, workspace, prompt)
     sent = "".join(m["content"] for m in calls[0])
-    assert len(sent) / 4 < 1500
-    assert "SECRET_BODY" not in sent and "DIFF_BODY" not in sent
+    # A file that the task names is sent once, which saves a round of reading. No other file is.
+    named = "SECRET_BODY = 1\n" * 500 if "module_01" in task else ""
+    assert sent.count("SECRET_BODY") == (500 if named else 0)
+    assert (len(sent) - len(named)) / 4 < 1500
+    assert "DIFF_BODY" not in sent
 
 
 def test_listing_is_capped(tmp_path):
@@ -86,7 +89,7 @@ def test_unread_existing_file_is_shown_before_it_can_be_replaced(monkeypatch, tm
         "### FILE: keep.py\n```python\n<<<<<<< SEARCH\nIMPORTANT = 1\n=======\n"
         "IMPORTANT = 1\nADDED = 2\n>>>>>>> REPLACE\n```"
     )
-    _, calls, _, _ = bridge_messages(monkeypatch, tmp_path, "Update keep.py", replies=(whole, patch))
+    _, calls, _, _ = bridge_messages(monkeypatch, tmp_path, "Update the constants module", replies=(whole, patch))
     assert "IMPORTANT = 1" in calls[1][-1]["content"]
     assert target.read_text(encoding="utf-8").splitlines() == ["IMPORTANT = 1", "ADDED = 2"]
 

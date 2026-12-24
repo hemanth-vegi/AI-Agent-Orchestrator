@@ -8,7 +8,7 @@ import { describeAgentStep, describeTarget, STARTING_STEP_ID } from "./liveTurn"
 import { terminateChildProcessTree } from "./processControl";
 
 const MAX_OUTPUT_CHARS = 1_000_000;
-const TELEMETRY_LINES = /^\{"type": ?"(?:agent_step|text_delta|token_usage)"[^\n]*\n/gm;
+const TELEMETRY_LINES = /^\{"type": ?"(?:agent_step|text_delta|token_usage|answer_reset)"[^\n]*\n/gm;
 const SECRET_PATTERNS = [
   /(--?(?:api[_-]?key|access[_-]?token|secret|password|authorization)\s+)\S+/gi,
   /\bsk-or-v1-[A-Za-z0-9_-]{10,}\b/gi,
@@ -230,6 +230,8 @@ export interface OrchestratorRunOptions {
   onTextChunk?: (chunk: string) => void;
   /** Raw model text as it is generated. The cleaned text follows through onTextChunk. */
   onTextDelta?: (delta: string) => void;
+  /** The text so far was a working step and does not belong to the answer. */
+  onAnswerReset?: () => void;
   onToolPrompt?: (prompt: { id: string; command: string }) => Promise<boolean>;
   onEditorBufferHandoff?: (request: { agent: string; provider: string; model: string; file: string }) => Promise<"send" | "omit" | "stop">;
   onApproval: (request: ApprovalRequest) => Promise<number | null>;
@@ -1696,6 +1698,11 @@ export async function runOrchestratorTask(
             // Not valid JSON
           }
         }
+        if (/^\{"type": ?"answer_reset"\}$/.test(trimmed)) {
+          conversationalOutput = "";
+          options.onAnswerReset?.();
+          continue;
+        }
         if (trimmed.startsWith("{") && trimmed.includes('"text_delta"')) {
           try {
             const parsed = JSON.parse(trimmed);
@@ -1768,11 +1775,11 @@ export async function runOrchestratorTask(
         }
         if (
           /^(?:>\s*)?(?:📍|🔄|⚡|📝)\s*(?:\[TARGET RESOLUTION\]|Routing task|.*handed off|Staged\b)/i.test(trimmed) ||
-          /@@(?:READ|LIST):[^@\r\n]*@@/i.test(trimmed) ||
+          /@@(?:READ|LIST):[^@\r\n]*(?:@@|$)/i.test(trimmed) ||
           /^(?:<<<<<<<|>>>>>>>)\s*END\s*$/i.test(trimmed) ||
           /^(?:[A-Za-z0-9_.\-\s]+API (?:HTTP Error|request failed|returned no assistant text)|.*(?:HTTP 4\d\d|HTTP 5\d\d):)/i.test(trimmed)
         ) {
-          const readMatch = trimmed.match(/@@READ:([^@\r\n]+)@@/i);
+          const readMatch = trimmed.match(/@@READ:([^@\r\n]+)(?:@@|$)/i);
           if (readMatch) {
             const disp = formatDisplayFilePath(readMatch[1].trim(), projectPath);
             emitActivity("read", `Read ${disp.displayPath}`, {
@@ -1781,7 +1788,7 @@ export async function runOrchestratorTask(
               status: "done",
             });
           }
-          const listMatch = trimmed.match(/@@LIST:([^@\r\n]+)@@/i);
+          const listMatch = trimmed.match(/@@LIST:([^@\r\n]+)(?:@@|$)/i);
           if (listMatch) {
             const disp = formatDisplayFilePath(listMatch[1].trim(), projectPath);
             emitActivity("read", `Listed ${disp.displayPath}`, {
@@ -1818,7 +1825,7 @@ export async function runOrchestratorTask(
           });
         }
         const cleanedLine = line
-          .replace(/@@(?:READ|LIST):[^@\r\n]*@@/g, "")
+          .replace(/@@(?:READ|LIST):[^@\r\n]*(?:@@|$)/gm, "")
           .replace(/^\s*(?:<<<<<<<|>>>>>>>)\s*END\s*$/g, "");
         if (!cleanedLine.trim() && line.trim()) {
           continue;
@@ -1835,10 +1842,10 @@ export async function runOrchestratorTask(
         !lineRemainder.startsWith("Target project:") &&
         !lineRemainder.startsWith("Agent order:") &&
         !/^(?:>\s*)?(?:📍|🔄|⚡|📝)\s*(?:\[TARGET RESOLUTION\]|Routing task|.*handed off|Staged\b)/i.test(lineRemainder.trim()) &&
-        !/@@(?:READ|LIST):[^@\r\n]*@@/i.test(lineRemainder.trim()) &&
+        !/@@(?:READ|LIST):[^@\r\n]*(?:@@|$)/i.test(lineRemainder.trim()) &&
         !/^(?:<<<<<<<|>>>>>>>)\s*END\s*$/i.test(lineRemainder.trim())
       ) {
-        const cleanedRem = lineRemainder.replace(/@@(?:READ|LIST):[^@\r\n]*@@/g, "");
+        const cleanedRem = lineRemainder.replace(/@@(?:READ|LIST):[^@\r\n]*(?:@@|$)/gm, "");
         if (cleanedRem) {
           conversationalOutput += cleanedRem;
           options.onTextChunk?.(redactSecrets(cleanedRem));

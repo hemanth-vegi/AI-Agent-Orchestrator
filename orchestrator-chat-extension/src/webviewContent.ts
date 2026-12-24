@@ -200,7 +200,7 @@ const STYLES = `
     .activity-steps-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
     .activity-step-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
     .activity-step-main > .icon, .activity-step-main > .pulse-dot { flex: none; }
-    .activity-step-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+    .activity-step-label { flex: 0 0 auto; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
     .activity-step-row.running .activity-step-label { color: var(--text); }
     .activity-step-detail { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: 11px; }
     .activity-step-time { flex: none; margin-left: auto; color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }

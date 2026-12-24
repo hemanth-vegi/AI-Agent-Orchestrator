@@ -39,7 +39,7 @@
         "false"
       ],
       "timeout_seconds": 900,
-      "enabled": true
+      "enabled": false
     },
     {
       "name": "cline-free-router",
@@ -107,7 +107,7 @@
     },
     {
       "name": "cline-groq-llama3",
-      "label": "Groq (Llama 3.3 70B)",
+      "label": "Groq (GPT-OSS 120B)",
       "type": "cline_cli",
       "tier": "fast_coding",
       "tags": [
@@ -121,7 +121,7 @@
         "--provider",
         "groq",
         "--model",
-        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-120b",
         "--auto-approve",
         "false"
       ],
@@ -145,7 +145,7 @@
         "--provider",
         "gemini",
         "--model",
-        "gemini-helium",
+        "gemini-3.5-flash-lite",
         "--auto-approve",
         "false"
       ],
@@ -281,7 +281,7 @@
         "--provider",
         "nvidia",
         "--model",
-        "nvidia/nemotron-3-ultra-550b-a55b",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
         "--auto-approve",
         "false"
       ],

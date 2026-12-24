@@ -35,6 +35,9 @@ import {
   addProviderErrorStep,
   closeSteps,
   mergeActivityStep,
+  routeLabel,
+  stripToolMarkup,
+  attachDraft,
   type TokenCount,
   TokenMeter,
   type TokenTotals,
@@ -52,8 +55,8 @@ export function cleanAssistantDisplayText(raw: string): string {
   if (!raw) {
     return "";
   }
-  let text = raw
-    .replace(/@@(?:READ|LIST):[^@\r\n]*@@/g, "")
+  let text = stripToolMarkup(raw)
+    .replace(/@@(?:READ|LIST):[^@\r\n]*(?:@@|$)/gm, "")
     .replace(/^\s*(?:<<<<<<<|>>>>>>>)\s*END\s*$\r?\n?/gm, "")
     .replace(/^\s*>\s*📝\s*Staged[^\r\n]*$\r?\n?/gm, "")
     .replace(/^[^\r\n]*(?:API HTTP Error|API request failed|returned no assistant text)[^\r\n]*$\r?\n?/gm, "");
@@ -76,6 +79,14 @@ export function cleanAssistantDisplayText(raw: string): string {
 
   text = collapseDuplicateProseLines(text);
   return text.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/** The changed-files card shows applied patches as a diff, so the answer does not repeat them. */
+export function withoutPatchBlocks(text: string): string {
+  return text
+    .replace(/(?:^|\n)[ \t]*#{1,4}[ \t]*(?:FILE:)?[^\r\n]*\r?\n+```[^\r\n]*\r?\n<<<<<<< SEARCH[\s\S]*?```/gi, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 type ChatMessage = {
@@ -1657,11 +1668,13 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
           }
           this.postTokenUsage();
         },
+        onAnswerReset: () => this.setDraftAside(live),
         onFailover: (event) => {
+          this.setDraftAside(live);
           this.updateSteps(addFailoverStep(this.currentActivitySteps, event));
           this.post({ type: "failoverEvent", event });
           this.appendOutput(
-            `Failover: ${event.fromProvider}/${event.fromModel} → ${event.toProvider}/${event.toModel}`
+            `Failover: ${routeLabel(event.fromProvider, event.fromModel)} → ${routeLabel(event.toProvider, event.toModel)}`
             + `${event.statusCode ? ` (HTTP ${event.statusCode})` : ""}`
             + `${event.reason ? `: ${event.reason}` : ""}\n`,
           );
@@ -1669,7 +1682,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
         onProviderError: (error) => {
           this.updateSteps(addProviderErrorStep(this.currentActivitySteps, error));
           this.post({ type: "providerError", error });
-          this.appendOutput(`Provider error (${error.provider}/${error.model}): ${error.reason}\n`);
+          this.appendOutput(`Provider error (${routeLabel(error.provider, error.model)}): ${error.reason}\n`);
         },
         onActivityStep: (step) => {
           if (step.path && (step.kind === "create" || step.kind === "edit" || step.kind === "delete")) {
@@ -1748,8 +1761,11 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
       const rawFinalText = stoppedByUser
         ? "Run stopped by user. Review any changes made before cancellation."
         : (live.text.trim() || result.summary || "No response generated.").trim();
-      const finalText = cleanAssistantDisplayText(rawFinalText);
       this.addUnreportedStagedFiles(targetProject);
+      const cleanText = cleanAssistantDisplayText(rawFinalText);
+      const finalText = this.lastChangedFiles.length > 0
+        ? withoutPatchBlocks(cleanText) || "The changes are ready for you to review."
+        : cleanText;
       this.finishTurn(live, finalText, stoppedByUser ? "stopped" : failed ? "failed" : "completed");
 
       await this.ensureActiveSession(text);
@@ -1779,6 +1795,15 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
       this.post({ type: "busy", value: false });
       this.onRunStateChange?.();
     }
+  }
+
+  /** Text of a failed agent or a finished working step goes under its step, not into the answer. */
+  private setDraftAside(live: LiveTurn): void {
+    const draft = cleanAssistantDisplayText(live.text || live.preview);
+    live.text = "";
+    live.preview = "";
+    this.updateSteps(attachDraft(this.currentActivitySteps, draft));
+    this.post({ type: "streamReset" });
   }
 
   private updateSteps(steps: ActivityStep[]): void {

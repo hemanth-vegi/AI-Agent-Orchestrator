@@ -26,11 +26,19 @@ groq = {"agent": "cline-b", "provider": "groq", "model": "gpt-oss-120b"}
 emit(type="active_model", label="Nemotron", **route)
 emit(type="agent_step", id="s1", kind="route", label="Routing", detail="openrouter/nvidia/nemotron:free", status="running")
 emit(type="token_usage", phase="preflight", input_tokens=1000, output_tokens=0, total_tokens=1000, estimated=True, **route)
+emit(type="agent_step", id="t1", kind="think", label="Reading the request", detail="", status="running")
+emit(type="text_delta", delta="[TOKEN_DEPLETED] HALF A DRAFT")
+emit(type="agent_step", id="t1", kind="think", label="Reading the request", detail="", status="error")
 emit(type="provider_error", status_code=429, category="rate_limit", reason="Rate limit", **route)
 emit(type="failover_event", from_agent="cline-a", from_provider="openrouter", from_model="m", to_agent="cline-b",
      to_provider="groq", to_model="gpt-oss-120b", to_label="Groq", status_code=429, reason="Rate limit")
 emit(type="active_model", label="Groq", **groq)
 emit(type="token_usage", phase="preflight", input_tokens=1200, output_tokens=0, total_tokens=1200, estimated=True, **groq)
+emit(type="agent_step", id="t2", kind="think", label="Reading the request", detail="", status="running")
+emit(type="text_delta", delta="FIRST WORKING STEP")
+emit(type="agent_step", id="t2", kind="think", label="Reading the request", detail="", status="done")
+print(json.dumps({"type": "answer_reset"}), flush=True)
+emit(type="agent_step", id="t3", kind="think", label="Continuing (step 2)", detail="", status="running")
 emit(type="text_delta", delta="Hello ")
 emit(type="text_delta", delta="world")
 emit(type="token_usage", phase="streaming", input_tokens=1200, output_tokens=5, total_tokens=1205, estimated=True, **groq)
@@ -152,7 +160,8 @@ test("extension forwards live events, restores exact totals, and accepts or reve
     // The backend is still running here: it waits for the "go" file.
     await waitFor("live tokens", () => last("tokenUsage")?.totals.turn.output === 5);
     assert.equal(last("streamEnd"), undefined);
-    const previews = posted.filter((message) => message.type === "streamPreview").map((message) => message.text);
+    const lastReset = posted.map((message) => message.type).lastIndexOf("streamReset");
+    const previews = posted.slice(lastReset).filter((message) => message.type === "streamPreview").map((message) => message.text);
     assert.equal(previews.join(""), "Hello world");
     const labels = last("activityStep").steps.map((item: any) => item.label);
     assert.ok(labels.includes("Routed to OpenRouter"), labels.join());
@@ -170,6 +179,11 @@ test("extension forwards live events, restores exact totals, and accepts or reve
     fs.writeFileSync(path.join(backend, "go"), "");
     const end = await waitFor("the end of the turn", () => last("streamEnd"));
     assert.equal(end.turn.outcome, "completed", end.text);
+    // Unfinished drafts are kept under the step that wrote them, never in the answer.
+    assert.doesNotMatch(end.text, /DRAFT|WORKING STEP|TOKEN_DEPLETED/);
+    const drafts = last("activityStep").steps.map((item: any) => item.outputPreview ?? "").join("|");
+    assert.match(drafts, /HALF A DRAFT/);
+    assert.match(drafts, /FIRST WORKING STEP/);
     // 1000 estimated for the request that failed, plus the exact count of the one that answered.
     assert.deepEqual(end.turn.tokens, { input: 2400, output: 410, total: 2810, estimated: true });
     assert.deepEqual(end.filesChanged.map((item: any) => [path.basename(item.path), item.status, item.review]), [

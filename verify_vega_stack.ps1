@@ -1,15 +1,15 @@
 # verify_vega_stack.ps1 - One-command wiring gate for the Vega-IDE stack.
 # Exits 0 only when EVERY check passes; exits 1 on any failure.
 # Checks: (1) py_compile + core pytest, (2) extension compile + npm test + webview
-# <script> parse, (3) SHA-256 parity of out/ + package.json vs BOTH installed
-# targets, (4) /health, /v1/models, /v1/status (valid JSON, no STOPPED_BY_SAFETY_GUARD),
+# <script> parse, (3) SHA-256 parity of out/src + package.json vs every app folder vega.exe
+# can load, and no second copy in ~/.vega/extensions (it would override the built-in one), (4) /health, /v1/models, /v1/status (valid JSON, no STOPPED_BY_SAFETY_GUARD),
 # (5) PASS/FAIL summary table.
 
 $ErrorActionPreference = 'Continue'
 $BackendRoot    = $PSScriptRoot
 $ExtensionRoot  = Join-Path $BackendRoot 'orchestrator-chat-extension'
-$Target1 = 'C:\CloudLab\Vega-IDE-Build\vscode-win32-x64\resources\app\extensions\orchestrator-chat'
-$Target2 = Join-Path $HOME '.vega\extensions\orchestrator-chat'
+$VegaBuildRoot  = 'C:\CloudLab\Vega-IDE-Build'
+$UserExtensions = Join-Path $HOME '.vega\extensions'
 $BaseUrl = 'http://127.0.0.1:8765'
 
 $script:rows   = New-Object System.Collections.Generic.List[object]
@@ -84,13 +84,14 @@ $tmpJs = Join-Path $env:TEMP 'vega_gate_webview_parse.cjs'
 [System.IO.File]::WriteAllText($tmpJs, $parseScript)
 Invoke-Checked -Name 'webview <script> parses (new Function)' -WorkingDir $BackendRoot -Command { node $tmpJs $ExtensionRoot }
 
-Write-Host '=== [3/4] Sync parity: out/ + package.json vs BOTH installed targets ==='
+Write-Host '=== [3/4] Sync parity: out/src + package.json vs built-in copies; no duplicate ==='
 function Get-TreeHashes {
     param([string]$Root)
     $map = @{}
-    if (-not (Test-Path (Join-Path $Root 'out'))) { return $map }
-    Get-ChildItem -Path (Join-Path $Root 'out') -Recurse -File | ForEach-Object {
-        $rel = $_.FullName.Substring((Join-Path $Root 'out').Length + 1)
+    $code = Join-Path $Root 'out\src'  # packaging ships out/src only, not the compiled tests
+    if (-not (Test-Path $code)) { return $map }
+    Get-ChildItem -Path $code -Recurse -File | ForEach-Object {
+        $rel = $_.FullName.Substring($code.Length + 1)
         $map[$rel] = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash
     }
     if (Test-Path (Join-Path $Root 'package.json')) {
@@ -99,7 +100,14 @@ function Get-TreeHashes {
     return $map
 }
 $srcHashes = Get-TreeHashes -Root $ExtensionRoot
-foreach ($t in @(@{ P = $Target1; N = 'target1 Vega-IDE-Build (active vega.exe)' }, @{ P = $Target2; N = 'target2 ~/.vega/extensions' })) {
+# vega.exe loads the versioned app folder, so ask the build config which folders are active.
+$appDirs = @(& node -e "require(process.argv[1]).getActiveAppDirs().forEach(a => console.log(a.id + '|' + a.appDir))" "$VegaBuildRoot\vega.config.js")
+$targets = @($appDirs | Where-Object { $_ -match '\|' } | ForEach-Object {
+    $id, $dir = $_ -split '\|', 2
+    @{ P = (Join-Path $dir 'extensions\orchestrator-chat'); N = "built-in $id" }
+})
+Add-Result -Name 'active Vega app folders found' -Ok ($srcHashes.Count -gt 1 -and $targets.Count -gt 0) -Detail "folders=$($targets.Count)"
+foreach ($t in $targets) {
     if (-not (Test-Path $t.P)) {
         Add-Result -Name "hash parity $($t.N)" -Ok $false -Detail "MISSING TREE: $($t.P)"
         continue
@@ -117,6 +125,14 @@ foreach ($t in @(@{ P = $Target1; N = 'target1 Vega-IDE-Build (active vega.exe)'
     $entryRel = 'out\src\extension.js'
     Add-Result -Name "entry point exists ($($t.N))" -Ok (Test-Path (Join-Path $t.P $entryRel)) -Detail $entryRel
 }
+
+$duplicates = @(Get-ChildItem -Path $UserExtensions -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^(local\.)?orchestrator-chat(-|$)' } | ForEach-Object { "folder $($_.Name)" })
+$manifest = Join-Path $UserExtensions 'extensions.json'
+if ((Test-Path $manifest) -and (Select-String -Path $manifest -Pattern 'orchestrator-chat' -SimpleMatch -Quiet)) {
+    $duplicates += 'extensions.json entry'
+}
+Add-Result -Name 'no duplicate in ~/.vega/extensions' -Ok ($duplicates.Count -eq 0) -Detail ($duplicates -join ', ')
 
 Write-Host '=== [4/4] Proxy endpoints on http://127.0.0.1:8765 ==='
 try {

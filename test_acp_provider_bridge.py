@@ -150,7 +150,7 @@ def test_ambiguous_or_chat_prompts_do_not_apply_unlabelled_or_labelled_files(mon
     assert "ORCHESTRATOR_STATUS: COMPLETE" in chat_result
 
 
-def test_call_groq_maps_deprecated_qwen_to_llama(monkeypatch):
+def test_call_groq_maps_unapproved_model_to_default(monkeypatch):
     observed = {}
 
     def fake_compat(url, model, messages, api_key, timeout=30, provider=None):
@@ -163,7 +163,7 @@ def test_call_groq_maps_deprecated_qwen_to_llama(monkeypatch):
 
     res = acp_provider_bridge.call_groq("qwen/qwen3.8-27b", [{"role": "user", "content": "hi"}], "key123")
     assert res.text == "groq-response"
-    assert observed["model"] == "llama-3.3-70b-versatile"
+    assert observed["model"] == "openai/gpt-oss-120b"
     assert observed["provider"] == "groq"
     assert "api.groq.com" in observed["url"]
 
@@ -350,17 +350,17 @@ def test_gemini_candidates_prefer_fast_flash_models(monkeypatch):
     acp_provider_bridge._FAILED_GEMINI_MODELS.clear()
 
     def fake_discover(api_key, timeout=10, force_refresh=False):
-        return ["gemini-3.7-flash", "gemini-helium", "gemini-3.8-flash"]
+        return ["gemini-3.7-flash", "gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
 
     monkeypatch.setattr(acp_provider_bridge, "_discover_gemini_models", fake_discover)
 
-    candidates, verified = acp_provider_bridge._gemini_model_candidates("gemini-helium", "fake-key")
+    candidates, verified = acp_provider_bridge._gemini_model_candidates("gemini-3.5-flash-lite", "fake-key")
     assert verified is True
-    assert candidates[0] == "gemini-helium"
+    assert candidates[0] == "gemini-3.5-flash-lite"
     assert candidates.index("gemini-3.8-flash") < candidates.index("gemini-3.7-flash")
 
-    resolved, _ = acp_provider_bridge.resolve_gemini_model("gemini-helium", "fake-key")
-    assert resolved == "gemini-helium"
+    resolved, _ = acp_provider_bridge.resolve_gemini_model("gemini-3.5-flash-lite", "fake-key")
+    assert resolved == "gemini-3.5-flash-lite"
 
 
 def test_file_named_only_for_context_is_asked_about_once(monkeypatch, tmp_path):
