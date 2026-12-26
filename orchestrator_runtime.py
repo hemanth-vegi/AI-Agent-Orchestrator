@@ -389,7 +389,7 @@ def _token_count(attempt: Mapping[str, Any]) -> int | None:
     candidates = [attempt.get("provider_usage_metadata"), attempt.get("metering"), attempt.get("usage")]
     for value in candidates:
         if isinstance(value, Mapping):
-            for key in ("total_tokens", "totalTokenCount", "total_tokens_used"):
+            for key in ("total_tokens", "totalTokenCount", "total_tokens_used", "totalTokens"):
                 token = value.get(key)
                 if isinstance(token, int) and token >= 0:
                     return token

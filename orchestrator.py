@@ -5787,6 +5787,10 @@ def _extract_token_usage(usage: Any, metering: Any = None) -> tuple[int, int, in
         completion_tok = completion_tok or _safe_int_token(billed_sub.get("output_tokens"))
         prompt_tok = prompt_tok or _safe_int_token(meta.get("input_tokens"))
         completion_tok = completion_tok or _safe_int_token(meta.get("output_tokens"))
+        # ACP / GitHub Copilot CLI camelCase usage
+        prompt_tok = prompt_tok or _safe_int_token(meta.get("inputTokens"))
+        completion_tok = completion_tok or _safe_int_token(meta.get("outputTokens"))
+        total_tok = total_tok or _safe_int_token(meta.get("totalTokens"))
         # Ollama
         prompt_tok = prompt_tok or _safe_int_token(meta.get("prompt_eval_count"))
         completion_tok = completion_tok or _safe_int_token(meta.get("eval_count"))

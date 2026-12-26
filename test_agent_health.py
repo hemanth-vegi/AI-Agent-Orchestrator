@@ -228,3 +228,59 @@ def test_copilot_acp_bridge_reports_working_when_verified(tmp_path, monkeypatch)
     copilot_row = report["routes"][0]
     assert copilot_row["status"] == "WORKING"
     assert "copilot --acp --disable-builtin-mcps" in copilot_row["credential_status"]
+
+
+def test_attempt_history_cache_reuses_unchanged_and_invalidates_on_change(tmp_path, monkeypatch):
+    state_dir = tmp_path / "state"
+    logs_dir = tmp_path / "logs"
+    state_dir.mkdir()
+    logs_dir.mkdir()
+    monkeypatch.setattr(agent_health, "STATE_DIR", state_dir)
+    monkeypatch.setattr(agent_health, "LOG_DIR", logs_dir)
+
+    latest = state_dir / "latest.json"
+    latest.write_text(
+        json.dumps({"run_id": "r1", "attempts": [_attempt("a1", "first")]}),
+        encoding="utf-8",
+    )
+    h1 = agent_health._load_attempt_history()
+    assert h1["a1"][0]["response"] == "first"
+
+    orig_read_text = Path.read_text
+    reads = []
+
+    def counting_read_text(self, *args, **kwargs):
+        if self == latest:
+            reads.append(self)
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    h2 = agent_health._load_attempt_history()
+    assert h2["a1"][0]["response"] == "first"
+    assert reads == []
+
+    # Mutate file with a different size/mtime so cache invalidates
+    latest.write_text(
+        json.dumps({"run_id": "r2", "attempts": [_attempt("a1", "second updated reply")]}),
+        encoding="utf-8",
+    )
+    h3 = agent_health._load_attempt_history()
+    assert h3["a1"][0]["response"] == "second updated reply"
+    assert len(reads) == 1
+
+
+def test_copilot_acp_health_check_caches_failures_briefly(monkeypatch):
+    agent_health._COPILOT_ACP_HEALTH_CACHE.update({"expires": 0.0, "ok": False, "detail": ""})
+    calls = []
+
+    def fake_popen(*_args, **_kwargs):
+        calls.append(1)
+        raise OSError("boom")
+
+    monkeypatch.setattr(agent_health.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(agent_health, "shutil_which", lambda _cmd: "copilot.exe")
+
+    ok1, _ = agent_health.check_copilot_acp_bridge("copilot.exe", ["--acp"])
+    ok2, _ = agent_health.check_copilot_acp_bridge("copilot.exe", ["--acp"])
+    assert ok1 is False and ok2 is False
+    assert len(calls) == 1

@@ -157,3 +157,32 @@ def test_copilot_stays_blocked_when_the_balance_cannot_be_read(tmp_path, monkeyp
     assert live_allowance(tmp_path) == {}
     monkeypatch.setattr(provider_policy.shutil, "which", lambda _name: None)
     assert live_allowance(tmp_path) == {}
+
+
+def test_copilot_acp_camelcase_usage_is_extracted():
+    import orchestrator_runtime
+    import provider_streaming
+
+    usage = {"inputTokens": 1200, "outputTokens": 80, "totalTokens": 1280, "thoughtTokens": 20}
+    assert orchestrator._extract_token_usage(usage) == (1200, 80, 1280)
+    assert orchestrator._extract_token_usage({}, [{"kind": "usage", **usage}]) == (1200, 80, 1280)
+    assert provider_streaming.normalize_usage(usage) == (1200, 80, 1280)
+    assert orchestrator_runtime._token_count({"provider_usage_metadata": [{"kind": "usage", **usage}]}) == 1280
+
+
+@pytest.mark.parametrize("allowance", [
+    {},
+    {"included_allowance_verified": True, "remaining_included_requests": 0, "allowance_resets": "2027-01-01"},
+])
+def test_bridge_blocks_copilot_without_verified_free_balance(monkeypatch, allowance):
+    import acp_provider_bridge
+
+    called = []
+    monkeypatch.setattr(provider_policy, "copilot_allowance", lambda *_args, **_kwargs: allowance)
+    monkeypatch.setattr(acp_provider_bridge, "call_copilot_cli", lambda *_args, **_kwargs: called.append(1) or "no")
+
+    with pytest.raises(RuntimeError, match="Zero-cost policy blocked GitHub Copilot"):
+        acp_provider_bridge.call_provider_messages(
+            "github", "copilot-cli", [{"role": "user", "content": "hi"}], {}, timeout=5
+        )
+    assert called == []

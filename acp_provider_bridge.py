@@ -44,6 +44,7 @@ if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
 import orchestrator_runtime
+import provider_policy
 import provider_streaming
 from provider_policy import APPROVED_FREE_MODELS, PROVIDERS, TOKENS_PER_MINUTE, authorize_model_request, normalize_model_id, route_label
 
@@ -2198,6 +2199,10 @@ def _call_provider_route(
             raise ValueError("Z.ai API key is missing from .env or environment")
         return _coerce_provider_result(call_zai(model, messages, key, timeout=timeout), prov, model)
     elif prov in {"github", "copilot"}:
+        allowance = provider_policy.copilot_allowance(BRIDGE_DIR / "state", max_age=60)
+        decision = provider_policy.evaluate_route({"name": "copilot", "type": "acp", "enabled": True, **allowance})
+        if not allowance or not decision.eligible:
+            raise RuntimeError(f"Zero-cost policy blocked GitHub Copilot: {decision.reason}")
         telemetry = provider_streaming.CallTelemetry(prov, model or "copilot-cli", messages)
         try:
             text = call_copilot_cli(messages, timeout=timeout)

@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -352,29 +353,61 @@ def _timestamp_value(value: Any, fallback: float = 0.0) -> float:
         return fallback
 
 
+_ATTEMPT_HISTORY_LOCK = threading.Lock()
+_ATTEMPT_HISTORY_CACHE: Dict[str, Tuple[int, int, str, List[Dict[str, Any]]]] = {}
+
+
 def _load_attempt_history() -> Dict[str, List[Dict[str, Any]]]:
     """Read saved run histories, deduplicating latest.json from its run log."""
     candidates = list(LOG_DIR.glob("run-*.json"))
     latest_path = STATE_DIR / "latest.json"
     if latest_path.is_file():
         candidates.append(latest_path)
+    candidate_keys = {str(p) for p in candidates}
+    log_prefix = str(LOG_DIR) + os.sep
+    state_key = str(latest_path)
     found: Dict[str, Dict[tuple[str, str], Dict[str, Any]]] = {}
-    for path in candidates:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-            run_id = str(data.get("run_id") or path.stem)
-            file_time = path.stat().st_mtime
-        except Exception:
-            continue
-        for attempt in data.get("attempts", []):
-            if not isinstance(attempt, dict) or not attempt.get("agent"):
+    with _ATTEMPT_HISTORY_LOCK:
+        for cached_key in list(_ATTEMPT_HISTORY_CACHE.keys()):
+            if cached_key not in candidate_keys and (
+                cached_key.startswith(log_prefix) or cached_key == state_key
+            ):
+                _ATTEMPT_HISTORY_CACHE.pop(cached_key, None)
+        for path in candidates:
+            cache_key = str(path)
+            try:
+                st = path.stat()
+                mtime_ns = st.st_mtime_ns
+                size = st.st_size
+                file_time = st.st_mtime
+            except OSError:
+                _ATTEMPT_HISTORY_CACHE.pop(cache_key, None)
                 continue
-            key = (run_id, str(attempt.get("started_at") or attempt.get("agent")))
-            row = dict(attempt)
-            row["_history_time"] = _timestamp_value(attempt.get("finished_at") or attempt.get("started_at"), file_time)
-            previous = found.setdefault(str(attempt["agent"]), {}).get(key)
-            if previous is None or row["_history_time"] > previous["_history_time"]:
-                found[str(attempt["agent"])][key] = row
+            cached = _ATTEMPT_HISTORY_CACHE.get(cache_key)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                run_id, cached_rows = cached[2], cached[3]
+            else:
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    _ATTEMPT_HISTORY_CACHE.pop(cache_key, None)
+                    continue
+                run_id = str(data.get("run_id") or path.stem)
+                cached_rows = []
+                for attempt in data.get("attempts", []):
+                    if not isinstance(attempt, dict) or not attempt.get("agent"):
+                        continue
+                    row = dict(attempt)
+                    row["_history_time"] = _timestamp_value(
+                        attempt.get("finished_at") or attempt.get("started_at"), file_time
+                    )
+                    cached_rows.append(row)
+                _ATTEMPT_HISTORY_CACHE[cache_key] = (mtime_ns, size, run_id, cached_rows)
+            for row in cached_rows:
+                key = (run_id, str(row.get("started_at") or row.get("agent")))
+                previous = found.setdefault(str(row["agent"]), {}).get(key)
+                if previous is None or row["_history_time"] > previous["_history_time"]:
+                    found[str(row["agent"])][key] = dict(row)
     result: Dict[str, List[Dict[str, Any]]] = {}
     for agent_name, entries in found.items():
         result[agent_name] = sorted(entries.values(), key=lambda item: item["_history_time"])
@@ -503,6 +536,7 @@ def get_ide_host_status() -> Dict[str, Any]:
     }
 
 
+_COPILOT_ACP_HEALTH_LOCK = threading.Lock()
 _COPILOT_ACP_HEALTH_CACHE: Dict[str, Any] = {"expires": 0.0, "ok": False, "detail": ""}
 
 
@@ -521,70 +555,72 @@ def check_copilot_acp_bridge(command: str, args: List[str]) -> Tuple[bool, str]:
     except Exception:
         pass
 
-    now = time.monotonic()
-    if _COPILOT_ACP_HEALTH_CACHE["expires"] > now:
-        return bool(_COPILOT_ACP_HEALTH_CACHE["ok"]), str(_COPILOT_ACP_HEALTH_CACHE["detail"])
+    with _COPILOT_ACP_HEALTH_LOCK:
+        now = time.monotonic()
+        if _COPILOT_ACP_HEALTH_CACHE["expires"] > now:
+            return bool(_COPILOT_ACP_HEALTH_CACHE["ok"]), str(_COPILOT_ACP_HEALTH_CACHE["detail"])
 
-    resolved_cmd = command if Path(command).is_file() else (shutil_which(command) or "")
-    if not resolved_cmd:
-        return False, "Copilot CLI executable not found"
+        resolved_cmd = command if Path(command).is_file() else (shutil_which(command) or "")
+        if not resolved_cmd:
+            return False, "Copilot CLI executable not found"
 
-    ok = False
-    detail = "Copilot ACP initialize failed"
-    proc = None
-    try:
-        proc = subprocess.Popen(
-            [resolved_cmd, "--acp", "--stdio", "--disable-builtin-mcps"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            shell=False,
-        )
-        if proc.stdin and proc.stdout:
-            proc.stdin.write(json.dumps({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {"protocolVersion": 1, "clientCapabilities": {}},
-            }) + "\n")
-            proc.stdin.flush()
-            # Read with bounded helper thread (3s) so status probe never stalls
-            result_box: List[str] = []
+        ok = False
+        detail = "Copilot ACP initialize failed"
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [resolved_cmd, "--acp", "--stdio", "--disable-builtin-mcps"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.stdin and proc.stdout:
+                proc.stdin.write(json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": 1, "clientCapabilities": {}},
+                }) + "\n")
+                proc.stdin.flush()
+                # Read with bounded helper thread (6s) so status probe never stalls
+                result_box: List[str] = []
 
-            def _read_one() -> None:
+                def _read_one() -> None:
+                    try:
+                        result_box.append(proc.stdout.readline())
+                    except Exception:
+                        pass
+
+                rt = threading.Thread(target=_read_one, daemon=True)
+                rt.start()
+                rt.join(timeout=6.0)
+                if result_box and result_box[0].strip():
+                    msg = json.loads(result_box[0])
+                    if isinstance(msg, dict) and isinstance(msg.get("result"), dict) and "protocolVersion" in msg["result"]:
+                        ok = True
+                        detail = "ACP Bridge Verified (copilot --acp --disable-builtin-mcps)"
+        except Exception as exc:
+            detail = f"Copilot ACP handshake failed: {exc}"
+        finally:
+            if proc is not None:
                 try:
-                    result_box.append(proc.stdout.readline())
+                    proc.terminate()
+                    proc.wait(timeout=1)
                 except Exception:
-                    pass
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
 
-            rt = __import__("threading").Thread(target=_read_one, daemon=True)
-            rt.start()
-            rt.join(timeout=6.0)
-            if result_box and result_box[0].strip():
-                msg = json.loads(result_box[0])
-                if isinstance(msg, dict) and isinstance(msg.get("result"), dict) and "protocolVersion" in msg["result"]:
-                    ok = True
-                    detail = "ACP Bridge Verified (copilot --acp --disable-builtin-mcps)"
-    except Exception as exc:
-        detail = f"Copilot ACP handshake failed: {exc}"
-    finally:
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=1)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-
-    _COPILOT_ACP_HEALTH_CACHE["expires"] = now + (300.0 if ok else 0.0)
-    _COPILOT_ACP_HEALTH_CACHE["ok"] = ok
-    _COPILOT_ACP_HEALTH_CACHE["detail"] = detail
-    return ok, detail
+        _COPILOT_ACP_HEALTH_CACHE["expires"] = now + (300.0 if ok else 30.0)
+        _COPILOT_ACP_HEALTH_CACHE["ok"] = ok
+        _COPILOT_ACP_HEALTH_CACHE["detail"] = detail
+        return ok, detail
 
 
 def get_orchestrator_agents_health(
@@ -781,7 +817,7 @@ def get_orchestrator_agents_health(
             latest_error = _attempt_error_text(latest_attempt)
 
         if provider_policy and agent.get("name") == "copilot" and enabled and "included_allowance_verified" not in agent:
-            agent = {**agent, **provider_policy.copilot_allowance(Path(__file__).resolve().parent / "state")}
+            agent = {**agent, **provider_policy.copilot_allowance(STATE_DIR)}
         zero_cost_decision = (
             provider_policy.evaluate_route(agent, evaluation_task=False, config=config)
             if provider_policy else None

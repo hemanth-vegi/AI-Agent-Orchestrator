@@ -1961,6 +1961,14 @@ def start_server() -> None:
                 httpd = ThreadedHTTPServer((HOST, PORT), OrchestratorProxyHandler)
 
             with httpd:
+                if agent_health is not None:
+                    def _warm_status_caches() -> None:
+                        try:
+                            agent_health.get_orchestrator_agents_health()
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_warm_status_caches, daemon=True).start()
                 print(f"[ORCHESTRATOR-PROXY] Ready. Listening on {HOST}:{PORT}...")
                 httpd.serve_forever()
         except KeyboardInterrupt:

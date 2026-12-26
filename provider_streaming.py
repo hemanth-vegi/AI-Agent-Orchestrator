@@ -359,12 +359,12 @@ def normalize_usage(usage: Any) -> Optional[Tuple[int, int, int]]:
         usage = nested
     inp = _count(
         usage.get("prompt_tokens") or usage.get("promptTokenCount")
-        or usage.get("input_tokens") or usage.get("prompt_eval_count")
+        or usage.get("input_tokens") or usage.get("inputTokens") or usage.get("prompt_eval_count")
     )
     out = _count(
-        usage.get("completion_tokens") or usage.get("output_tokens") or usage.get("eval_count")
+        usage.get("completion_tokens") or usage.get("output_tokens") or usage.get("outputTokens") or usage.get("eval_count")
     ) or (_count(usage.get("candidatesTokenCount")) + _count(usage.get("thoughtsTokenCount")))
-    total = _count(usage.get("total_tokens") or usage.get("totalTokenCount"))
+    total = _count(usage.get("total_tokens") or usage.get("totalTokenCount") or usage.get("totalTokens"))
     if not (inp or out or total):
         return None
     return inp, out, total or inp + out
