@@ -469,6 +469,7 @@ def test_hidden_text_still_counts_tokens():
 
 def orchestrate(monkeypatch, capsys, project, task, *extra, review=True, only=()):
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
+    cfg["project_path"] = str(project)  # the configured one exists only on the owner's computer
     cfg["agents"] = [a for a in cfg["agents"] if not only or a["name"] in only]
     monkeypatch.setattr(orchestrator, "read_config", lambda: json.loads(json.dumps(cfg)))
     for name in ("ORCHESTRATOR_AUTO_APPROVE", "ORCHESTRATOR_SPECIALIST_PIPELINE", "ORCHESTRATOR_STAGED_REVIEW"):
@@ -480,7 +481,8 @@ def orchestrate(monkeypatch, capsys, project, task, *extra, review=True, only=()
         monkeypatch.setattr(orchestrator, name, False)
     monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--ui-mode", "--confirm", "--project", str(project), "--task", task, *extra])
     code = orchestrator.main()
-    out = capsys.readouterr().out
+    out, errors = capsys.readouterr()
+    assert (orchestrator.STATE_DIR / "latest.json").is_file(), errors
     events = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
     return code, json.loads((orchestrator.STATE_DIR / "latest.json").read_text(encoding="utf-8")), events, out
 
@@ -531,4 +533,4 @@ def test_other_runs_keep_the_standard_path(project, monkeypatch, capsys, no_casc
     monkeypatch.setattr(orchestrator, "run_local_chat_only", lambda *a, **k: "answer")
     Models(monkeypatch)
     _, state, _, _ = orchestrate(monkeypatch, capsys, project, task, *extra, review=review, only=("cline-gemini-flash",))
-    assert "specialist_pipeline" not in state and no_cascade
+    assert "specialist_pipeline" not in state and state["attempts"]
