@@ -301,7 +301,7 @@ def run_orchestrator(project: Path, *scripts, permissions="safe_auto", answers="
     app = project.parent / "app"
     app.mkdir()
     for name in ("orchestrator", "target_resolver", "safety_guard", "provider_policy", "workspace_guard",
-                 "orchestrator_runtime", "provider_streaming", "project_tests"):
+                 "orchestrator_runtime", "provider_streaming", "project_tests", "specialist_pipeline"):
         shutil.copy2(ROOT / f"{name}.py", app)
     (app / "agent.py").write_text(agent_source or AGENT, encoding="utf-8")
     agents = []

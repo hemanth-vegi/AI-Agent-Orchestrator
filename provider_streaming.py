@@ -115,6 +115,17 @@ def small_edits_only(active: bool = True) -> Iterator[None]:
         _limits.small_edits = old
 
 
+@contextmanager
+def hidden_text() -> Iterator[None]:
+    """Report tokens but not text for calls in this thread, whose answers are data for the program."""
+    old = getattr(_limits, "hidden_text", False)
+    _limits.hidden_text = True
+    try:
+        yield
+    finally:
+        _limits.hidden_text = old
+
+
 # Real files repeat themselves too: table rows, fixtures, matrix entries. A model that is stuck never
 # stops, so the check waits for more repeated text, and for much more inside a code block or an edit.
 LOOP_CHARS = 1500
@@ -482,10 +493,11 @@ class CallTelemetry:
 
     def _flush_text(self) -> None:
         if self._pending:
-            emit({
-                "type": "text_delta", "delta": "".join(self._pending),
-                "provider": self.provider, "model": self.model,
-            })
+            if not getattr(_limits, "hidden_text", False):
+                emit({
+                    "type": "text_delta", "delta": "".join(self._pending),
+                    "provider": self.provider, "model": self.model,
+                })
             self._pending, self._pending_chars, self._sent_text = [], 0, True
         self._last_flush = _clock()
 

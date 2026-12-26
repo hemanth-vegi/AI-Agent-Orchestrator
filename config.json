@@ -360,6 +360,22 @@
     "enabled": true,
     "timeout_seconds": 45
   },
+  "specialist_pipeline": {
+    "enabled": true,
+    "max_files": 8,
+    "max_brief_tokens": 3000,
+    "max_seconds": 600,
+    "scout_seconds": 30,
+    "architect_seconds": 60,
+    "editor_seconds": 100,
+    "copilot_seconds": 240,
+    "roles": {
+      "scout": ["cline-gemini-flash", "cline-free-router"],
+      "architect": ["cline-groq-llama3", "cline-nvidia-evaluation", "cline-gemini-flash", "copilot"],
+      "editor": ["cline-cohere-direct", "cline-cloudflare-glm47-flash", "cline-gemini-flash", "copilot"],
+      "diagnosis": ["cline-nvidia-evaluation", "cline-groq-llama3"]
+    }
+  },
   "relay_settings": {
     "enable_midstream_relay": true,
     "enable_circuit_breaker": true,

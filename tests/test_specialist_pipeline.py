@@ -1,0 +1,534 @@
+"""The multi-file pipeline with scripted models: routing, plan checks, staging, repair, cost policy. No network."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import acp_provider_bridge as bridge
+import orchestrator
+import project_tests
+import provider_policy
+import provider_streaming
+import specialist_pipeline as sp
+
+ROOT = Path(__file__).resolve().parents[1]
+MODELS = {
+    "cline-gemini-flash": ("gemini", "gemini-3.5-flash-lite"),
+    "cline-free-router": ("openrouter", "openrouter/free"),
+    "cline-groq-llama3": ("groq", "openai/gpt-oss-120b"),
+    "cline-nvidia-evaluation": ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+    "cline-cohere-direct": ("cohere", "north-mini-code-1-0"),
+    "cline-cloudflare-glm47-flash": ("cloudflare", "@cf/zai-org/glm-4.7-flash"),
+    "copilot": ("github", "copilot"),
+    "cline-ollama-vega": ("ollama", "vega:latest"),
+}
+AGENTS = [{"name": n, "label": n} for n in MODELS]
+TASK = "Create a.py and b.py, and update c.txt"
+
+
+def fenced(text: str) -> str:
+    return f"```\n{text}\n```"
+
+
+def plan(*files: str) -> str:
+    return json.dumps([{"file": f, "action": "create", "goal": f"write {f}", "verify_hint": ""} for f in files])
+
+
+def patch(old: str, new: str) -> str:
+    return f"<<<<<<< SEARCH\n{old}\n=======\n{new}\n>>>>>>> REPLACE"
+
+
+class Models:
+    """Scripted answers per provider. An answer is text, a ProviderCallResult, an exception or a function."""
+
+    def __init__(self, monkeypatch, **answers):
+        self.answers = {k: list(v) if isinstance(v, (list, tuple)) else v for k, v in answers.items()}
+        self.calls: list[tuple[str, str]] = []
+        self.prompts: list[list[dict]] = []
+        monkeypatch.setattr(bridge, "call_provider_messages", self)
+        monkeypatch.setattr(bridge, "load_env", lambda *a, **k: {})
+
+    def __call__(self, provider, model, messages, env, timeout=30):
+        self.calls.append((provider, model))
+        self.prompts.append(messages)
+        script = self.answers.get(provider, bridge.ProviderCallResult(
+            text="", usage={}, provider=provider, model=model, error_category="transient_server_error",
+            error_summary="down", status_code=503))
+        answer = script.pop(0) if isinstance(script, list) else script
+        if callable(answer):
+            answer = answer(messages)
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, str):
+            return bridge.ProviderCallResult(text=answer, usage={"prompt_tokens": 10, "completion_tokens": 5},
+                                             provider=provider, model=model)
+        return answer
+
+    @property
+    def providers(self) -> list[str]:
+        return [p for p, _ in self.calls]
+
+
+class Run:
+    def __init__(self, project, task=TASK, blocked=(), tests=(), copilot=None, roles=None, **settings):
+        self.staged: list[tuple[str, str]] = []
+        self.tested: list[dict] = []
+        self.copilot_calls: list[tuple[str, dict]] = []
+        self.state: dict = {"attempts": []}
+        results = list(tests)
+
+        def run_tests(staged):
+            self.tested.append(dict(staged))
+            return results.pop(0) if results else None
+
+        def use_copilot(agent, prompt, staged, seconds):
+            self.copilot_calls.append((prompt, dict(staged)))
+            return copilot(prompt, staged)
+
+        cfg = {"specialist_pipeline": {"roles": roles or {}, **settings}}
+        self.pipeline = sp.Pipeline(project, task, sp.settings_from(cfg), AGENTS, self.state, sp.Hooks(
+            identity=lambda a: MODELS[a["name"]],
+            blocked=lambda a: "not confirmed as free" if a["name"] in blocked else "",
+            copilot=use_copilot, start_attempt=lambda a: None, finish_attempt=self.state["attempts"].append,
+            save=lambda: None, stage=lambda p, c: self.staged.append((Path(p).name, c)), run_tests=run_tests,
+            redact=str, now=orchestrator.now_iso,
+        ))
+        self.outcome = self.pipeline.run()
+
+    @property
+    def names(self):
+        return [name for name, _ in self.staged]
+
+    def attempts(self, phase):
+        return [(a["provider"], a["outcome"]) for a in self.state["attempts"] if a["phase"] == phase]
+
+
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / "work"
+    root.mkdir()
+    (root / "c.txt").write_bytes(b"one\ntwo\n")
+    return root.resolve()
+
+
+def disk(root: Path) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+# ---------------------------------------------------------------- when it starts
+
+
+@pytest.mark.parametrize("task, expected", [
+    ("Create pyproject.toml and requirements-dev.txt, and update Dockerfile with OCI labels", True),
+    ("Update src/a.py and src/b.py to use the new name", True),
+    ("Scaffold a small Flask project with tests", True),
+    ("Refactor logging across the whole project", True),
+    ("Fix the bug in calc.py", False),
+    ("Update calc.py so that `python -m pytest tests/test_calc.py` passes", False),
+    ("Update calc.py, but do not change utils.py or main.py", False),
+    ("Update src/app.py. In app.py rename the function run", False),
+    ("Create a page for my Node.js and Next.js notes in notes.md", False),
+    ("What do a.py and b.py do?", False),
+    ("Compare a.py and b.py", False),
+    ("Fix the login bug", False),
+])
+def test_only_multi_file_edits_start_the_pipeline(tmp_path, task, expected):
+    assert sp.is_multi_file_edit(task, tmp_path) is expected
+
+
+def test_opt_outs(tmp_path, monkeypatch):
+    on = sp.settings_from({"specialist_pipeline": {}})
+    assert sp.should_start(TASK, tmp_path, on, {})
+    assert not sp.should_start(TASK, tmp_path, on, {"specialistPipeline": False})
+    assert not sp.should_start(TASK + " without the specialist pipeline", tmp_path, on, {})
+    assert not sp.should_start(TASK, tmp_path, sp.settings_from({"specialist_pipeline": {"enabled": False}}), {})
+    assert not sp.should_start(TASK, tmp_path, sp.settings_from({}), {})
+    monkeypatch.setenv("ORCHESTRATOR_SPECIALIST_PIPELINE", "0")
+    assert not sp.should_start(TASK, tmp_path, sp.settings_from({"specialist_pipeline": {}}), {})
+
+
+def test_shipped_config_routes():
+    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
+    settings = sp.settings_from(cfg)
+    assert settings["enabled"] and settings["max_files"] == 8 and settings["max_brief_tokens"] == 3000
+    assert settings["roles"] == sp.DEFAULT_ROLES
+    names = {a["name"] for a in cfg["agents"]}
+    assert all(set(route) <= names for route in settings["roles"].values())
+
+
+# ---------------------------------------------------------------- scout
+
+
+def test_named_files_are_read_without_a_model_and_groq_stays_under_its_limit(project, monkeypatch):
+    for name in ("a.py", "b.py"):
+        (project / name).write_text("\n".join(f"def function_{i}(value):\n    return value * {i}\n" for i in range(4000)))
+    for i in range(500):
+        (project / f"module_with_a_long_name_{i}.py").write_text("x = 1\n")
+    models = Models(monkeypatch, groq="[]")
+    run = Run(project)
+    assert models.providers == ["groq"]
+    assert run.state["specialist_pipeline"]["scout"]["source"] == "local"
+    prompt = models.prompts[0]
+    chars = sum(len(m["content"]) for m in prompt)
+    # Even at three characters per token, with room for the answer.
+    assert chars / 3 + bridge.REPLY_RESERVE_TOKENS < provider_policy.TOKENS_PER_MINUTE["groq"]
+    assert run.state["specialist_pipeline"]["scout"]["brief_tokens"] <= 3000
+    assert "--- c.txt" in prompt[1]["content"] and "def function_0" in prompt[1]["content"]
+
+
+def test_scout_model_order_and_local_fallback(project, monkeypatch):
+    (project / "login.py").write_text("x = 1\n")
+    task = "Refactor the login code across the whole project"
+    models = Models(monkeypatch, gemini='["nope.py"]', openrouter='["login.py"]', groq="[]")
+    run = Run(project, task)
+    assert models.providers == ["gemini", "openrouter", "groq"]
+    assert run.state["specialist_pipeline"]["scout"]["files"] == ["login.py"]
+    assert run.attempts("scout") == [("gemini", "failed"), ("openrouter", "complete")]
+    models = Models(monkeypatch, groq="[]")
+    run = Run(project, task)
+    assert run.state["specialist_pipeline"]["scout"]["source"] == "local"
+    assert run.state["specialist_pipeline"]["scout"]["files"] == ["login.py"]
+
+
+def test_env_files_never_reach_a_model(project, monkeypatch):
+    (project / ".env").write_text("API_KEY=very-secret-value\n")
+    models = Models(monkeypatch, groq="[]")
+    Run(project, "Update .env and c.txt and create a.py")
+    assert "very-secret-value" not in json.dumps(models.prompts)
+
+
+# ---------------------------------------------------------------- architect
+
+
+@pytest.mark.parametrize("bad", [
+    "../outside.py", "/etc/passwd", "C:\\Windows\\x.py", "a/../../x.py", "~/x.py", ".env", ".git/config",
+    "node_modules/x.js", "",
+])
+def test_plan_paths_outside_the_workspace_are_rejected(project, bad):
+    with pytest.raises(ValueError):
+        sp.parse_plan(plan("a.py", bad), project)
+
+
+@pytest.mark.parametrize("text", [
+    "no json here", '{"file": "a.py"}', '["a.py"]', '[{"file": "a.py", "action": "delete", "goal": "x"}]',
+    '[{"file": "a.py", "action": "create"}]', '[{"file": "a.py", "action": "create", "goal": 3}]',
+])
+def test_plan_schema_is_strict(project, text):
+    with pytest.raises(ValueError):
+        sp.parse_plan(text, project)
+
+
+def test_plan_is_normalized(project):
+    text = "Here it is:\n```json\n" + json.dumps({"plan": [
+        {"file": "./c.txt", "action": "create", "goal": "first"},
+        {"file": "sub\\new.py", "action": "edit", "goal": "x"},
+        {"file": "C.txt", "action": "edit", "goal": "second"},
+    ]}) + "\n```"
+    items = sp.parse_plan(text, project)
+    assert [(i.file, i.action, i.goal) for i in items] == [("c.txt", "edit", "first\nsecond"), ("sub/new.py", "create", "x")]
+
+
+def test_bad_plan_gets_one_repair_then_the_next_architect(project, monkeypatch):
+    models = Models(monkeypatch, groq=["not json", plan("../x.py", "a.py")], nvidia=plan("a.py", "b.py"),
+                    cohere=fenced("x = 1"))
+    run = Run(project)
+    assert models.providers == ["groq", "groq", "nvidia", "cohere", "cohere"]
+    assert "rejected" in models.prompts[1][1]["content"]
+    assert run.attempts("architect") == [("groq", "failed"), ("groq", "failed"), ("nvidia", "complete")]
+    assert run.outcome.status == "complete" and run.names == ["a.py", "b.py"]
+
+
+def test_no_valid_plan_goes_back_to_the_standard_agents(project, monkeypatch):
+    models = Models(monkeypatch, groq="sorry", nvidia="sorry", gemini="sorry")
+    run = Run(project, blocked={"copilot"})
+    assert run.outcome.status == "no_plan" and not run.staged
+    assert models.providers == ["groq"] * 2 + ["nvidia"] * 2 + ["gemini"] * 2
+    Models(monkeypatch, groq=plan("a.py"))
+    assert Run(project).outcome.status == "single_file"
+
+
+def test_plan_is_capped(project, monkeypatch):
+    names = [f"f{i}.txt" for i in range(10)]
+    Models(monkeypatch, groq=plan(*names), cohere=fenced("x"))
+    run = Run(project)
+    assert run.names == names[:8] and run.outcome.status == "incomplete"
+    assert "f8.txt" in run.outcome.text and "f9.txt" in run.outcome.text
+
+
+# ---------------------------------------------------------------- editor
+
+
+def test_one_file_per_call_with_only_its_own_content(project, monkeypatch):
+    before = disk(project)
+    models = Models(monkeypatch, groq=plan("a.py", "b.py", "c.txt"), cohere=[
+        fenced("def alpha():\n    return 1"), fenced("from a import alpha"), patch("two", "three")])
+    run = Run(project)
+    assert run.outcome.status == "complete"
+    assert run.staged == [("a.py", "def alpha():\n    return 1\n"), ("b.py", "from a import alpha\n"), ("c.txt", "one\nthree\n")]
+    second, third = models.prompts[2][1]["content"], models.prompts[3][1]["content"]
+    assert "a.py (defines alpha)" in second and "return 1" not in second
+    assert "one\ntwo" in third and "import alpha" not in third
+    assert disk(project) == before
+
+
+def test_later_failure_keeps_earlier_files(project, monkeypatch):
+    def editor(messages):
+        return "I cannot do that" if "FILE: b.py" in messages[1]["content"] else fenced("x = 1")
+
+    Models(monkeypatch, groq=plan("a.py", "b.py", "d.py"), cohere=editor, cloudflare=editor, gemini=editor)
+    run = Run(project, blocked={"copilot"})
+    assert run.names == ["a.py", "d.py"] and set(run.pipeline.staged()) == {str(project / "a.py"), str(project / "d.py")}
+    assert run.outcome.status == "incomplete"
+    assert "Staged 2 of 3" in run.outcome.text and "- `b.py`" in run.outcome.text.split("Not done:")[1]
+
+
+def test_editor_order_and_no_second_call_to_a_provider_that_is_down(project, monkeypatch):
+    models = Models(monkeypatch, groq=plan("a.py", "b.py"), gemini=fenced("x = 1"))
+    run = Run(project)
+    assert models.providers == ["groq", "cohere", "cloudflare", "gemini", "gemini"]
+    assert run.outcome.status == "complete" and not run.copilot_calls
+
+
+def test_copilot_edit_counts_only_for_the_planned_file(project, monkeypatch):
+    Models(monkeypatch, groq=plan("a.py", "b.py"))
+
+    def copilot(prompt, staged):
+        name = "a.py" if "FILE: a.py" in prompt else "b.py"
+        return sp.Reply(text="done", edits={str(project / name): "y = 2\n", str(project / "other.py"): "z = 3\n"})
+
+    run = Run(project, copilot=copilot)
+    assert run.names == ["a.py", "b.py"] and run.outcome.status == "complete"
+    assert str(project / "a.py") in run.copilot_calls[1][1]
+
+
+def test_a_refused_action_stops_the_run(project, monkeypatch):
+    Models(monkeypatch, groq=plan("a.py", "b.py", "d.py"))
+    run = Run(project, copilot=lambda *_: sp.Reply(error_category="user_denied", error="no"))
+    assert len(run.copilot_calls) == 1 and run.pipeline.stopped and not run.staged
+
+
+@pytest.mark.parametrize("answer, base", [
+    ("no code", None), (fenced("a") + "\n" + fenced("b"), None), ("```\ncut off", None),
+    (patch("missing line", "x"), "one\ntwo\n"), (fenced("one"), "\n".join(f"line {i}" for i in range(90))),
+    (fenced("one\ntwo"), "one\ntwo\n"), (patch("a", "b"), None),
+])
+def test_unusable_answers(answer, base):
+    with pytest.raises(ValueError):
+        sp.apply_answer(answer, sp.PlanItem("a.txt", "edit", "change it"), base)
+
+
+def test_line_endings_and_markdown_fences_are_kept():
+    item = sp.PlanItem("a.txt", "edit", "change it")
+    assert sp.apply_answer(patch("two", "three"), item, "one\r\ntwo\r\n") == "one\r\nthree\r\n"
+    readme = "# Title\n\n```bash\nrun\n```\n\nEnd"
+    assert sp.apply_answer(f"```markdown\n{readme}\n```", sp.PlanItem("README.md", "create", "x"), None) == readme + "\n"
+
+
+# ---------------------------------------------------------------- verifier
+
+
+@pytest.mark.parametrize("name, good, bad", [
+    ("a.py", "x = 1\n", "def broken(:\n"), ("a.json", "{}", "{"), ("a.toml", "a = 1\n", "a = \n"),
+    ("a.yaml", "a: 1\n", "a: [1\n"),
+])
+def test_syntax_checks(name, good, bad):
+    if name.endswith(".toml"):
+        pytest.importorskip("tomllib")
+    if name.endswith(".yaml"):
+        pytest.importorskip("yaml")
+    assert not sp.syntax_problem(name, good) and sp.syntax_problem(name, bad)
+
+
+def test_syntax_error_is_repaired_once_and_never_shown(project, monkeypatch):
+    models = Models(monkeypatch, groq=plan("a.py", "b.py"),
+                    cohere=[fenced("def broken(:"), fenced("b = 1"), fenced("def fixed():\n    pass")])
+    run = Run(project)
+    assert run.staged == [("b.py", "b = 1\n"), ("a.py", "def fixed():\n    pass\n")]
+    assert run.state["specialist_pipeline"]["verifier"]["syntax_errors"] == ["a.py"]
+    assert "PROBLEM TO FIX NOW" in models.prompts[-1][1]["content"] and run.outcome.status == "complete"
+
+    models = Models(monkeypatch, groq=plan("a.py", "b.py"),
+                    cohere=[fenced("def broken(:"), fenced("b = 1"), fenced("def broken(:\n    pass")])
+    run = Run(project)
+    assert models.providers.count("cohere") == 3 and run.names == ["b.py"] and run.outcome.status == "incomplete"
+
+
+def test_missed_file_is_repaired_by_copilot_after_the_primary_editor_failed(project, monkeypatch):
+    answers = iter([sp.Reply(text="no change", edits={}), sp.Reply(text="ok", edits={str(project / "a.py"): "a = 1\n"})])
+
+    def editor(messages):
+        return "no" if "FILE: a.py" in messages[1]["content"] else fenced("b = 1")
+
+    models = Models(monkeypatch, groq=plan("a.py", "b.py"), cohere=editor, cloudflare=editor, gemini=editor)
+    run = Run(project, copilot=lambda *_: next(answers))
+    assert run.state["specialist_pipeline"]["verifier"]["missing"] == ["a.py"]
+    assert run.attempts("repair") == [("github", "complete")]
+    assert run.names == ["b.py", "a.py"] and run.outcome.status == "complete"
+    assert models.providers == ["groq", "cohere", "cloudflare", "gemini", "cohere"]
+
+
+def result(status, summary="1 failed", output=""):
+    return project_tests.TestResult(status, "pytest", summary, output)
+
+
+def test_failing_tests_get_one_targeted_repair(project, monkeypatch):
+    models = Models(monkeypatch, groq=plan("a.py", "b.py"), nvidia='{"file": "b.py", "fix": "return 2"}',
+                    cohere=[fenced("a = 1"), fenced("b = 1"), patch("b = 1", "b = 2")])
+    run = Run(project, tests=[result("failed", output="assert 1 == 2"), result("passed", "3 passed")])
+    assert models.providers == ["groq", "cohere", "cohere", "nvidia", "cohere"]
+    assert run.staged[-1] == ("b.py", "b = 2\n") and len(run.tested) == 2
+    assert "return 2" in models.prompts[-1][1]["content"]
+    assert run.outcome.status == "complete" and "Tests passed: 3 passed" in run.outcome.text
+
+
+def test_still_failing_tests_end_the_run_with_the_edits_kept(project, monkeypatch):
+    Models(monkeypatch, groq=plan("a.py", "b.py"), nvidia='{"file": "b.py", "fix": "x"}',
+           cohere=[fenced("a = 1"), fenced("b = 1"), patch("b = 1", "b = (")])
+    run = Run(project, tests=[result("failed"), result("failed")])
+    assert run.outcome.status == "incomplete" and run.pipeline.staged()[str(project / "b.py")] == "b = 1\n"
+    assert run.names == ["a.py", "b.py"]
+
+
+# ---------------------------------------------------------------- cost policy, local models, telemetry
+
+
+def test_blocked_routes_are_never_called(project, monkeypatch):
+    models = Models(monkeypatch, groq=plan("a.py", "b.py"), cohere=fenced("x = 1"))
+    run = Run(project, blocked={"cline-cohere-direct", "copilot"})
+    assert "cohere" not in models.providers and not run.copilot_calls
+    assert ("cohere", "skipped_not_suitable") in run.attempts("editor")
+    assert run.outcome.status == "incomplete" and not run.staged
+
+
+def hooks_for(tmp_path, cfg, store=None):
+    state = {"run_id": "t", "status": "running", "attempts": [], "events": []}
+    return orchestrator.make_pipeline_hooks(state=state, cfg=cfg, project=tmp_path, circuit_store=store,
+                                            auto_approve=False, run_tests=lambda s: None)
+
+
+def test_real_cost_policy_fails_closed(tmp_path, monkeypatch):
+    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
+    agents = {a["name"]: a for a in cfg["agents"]}
+    hooks = hooks_for(tmp_path, cfg)
+    cohere = agents["cline-cohere-direct"]
+    # Verified once at the start of the run, but the live balance can no longer be read.
+    copilot = {**agents["copilot"], "included_allowance_verified": True, "remaining_included_requests": 40}
+    assert hooks.blocked(cohere) == "" and hooks.blocked(copilot)
+    allowance = {"included_allowance_verified": True, "remaining_included_requests": 3}
+    monkeypatch.setattr(provider_policy, "copilot_allowance", lambda *a, **k: dict(allowance))
+    assert hooks.blocked(copilot) == ""
+    allowance["remaining_included_requests"] = 0
+    assert hooks.blocked(copilot)
+    args = ["some-paid-model" if x == "north-mini-code-1-0" else x for x in cohere["args"]]
+    assert hooks.blocked({**cohere, "args": args})
+    monkeypatch.setattr(orchestrator, "is_zero_cost_agent", lambda *a, **k: 1 / 0)
+    assert "failed" in hooks.blocked(cohere)
+
+
+def test_local_models_never_take_part(project, monkeypatch):
+    models = Models(monkeypatch)
+    roles = {role: [*names, "cline-ollama-vega"] for role, names in sp.DEFAULT_ROLES.items()}
+    run = Run(project, blocked={"copilot"}, roles=roles)
+    assert run.outcome.status == "no_plan" and "ollama" not in models.providers
+    assert all(a["provider"] != "ollama" for a in run.state["attempts"])
+
+
+def test_attempts_have_phase_tokens_and_time(project, monkeypatch):
+    events = []
+    provider_streaming.set_sink(events.append)
+    Models(monkeypatch, groq=plan("a.py", "b.py"), cohere=fenced("x = 1"))
+    run = Run(project)
+    attempts = run.state["attempts"]
+    assert [a["attempt_number"] for a in attempts] == [1, 2, 3]
+    assert [(a["phase"], a["provider"], a["file"]) for a in attempts] == [
+        ("architect", "groq", None), ("editor", "cohere", "a.py"), ("editor", "cohere", "b.py")]
+    assert all(a["tokens"] == {"input": 10, "output": 5, "total": 15, "estimated": False} for a in attempts)
+    assert all(a["duration_seconds"] >= 0 and a["finished_at"] for a in attempts)
+    assert run.state["specialist_pipeline"]["phases"]["editor"]["calls"] == 2
+    labels = [e["label"] for e in events if e["type"] == "agent_step" and e["status"] != "running"]
+    assert labels == ["Scout: reading the named files", "Architect: 2 files planned", "Editor [1/2] a.py",
+                      "Editor [2/2] b.py", "Verifier: checking the files"]
+
+
+def test_hidden_text_still_counts_tokens():
+    events = []
+    provider_streaming.set_sink(events.append)
+    with provider_streaming.hidden_text():
+        call = provider_streaming.CallTelemetry("groq", "m", [{"content": "hello there"}])
+        call.on_delta('[{"file": "a.py"}]' * 10)
+        call.finish()
+    assert {e["type"] for e in events} == {"token_usage"} and provider_streaming.session_total() > 0
+
+
+# ---------------------------------------------------------------- through the orchestrator
+
+
+def orchestrate(monkeypatch, capsys, project, task, *extra, review=True, only=()):
+    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
+    cfg["agents"] = [a for a in cfg["agents"] if not only or a["name"] in only]
+    monkeypatch.setattr(orchestrator, "read_config", lambda: json.loads(json.dumps(cfg)))
+    for name in ("ORCHESTRATOR_AUTO_APPROVE", "ORCHESTRATOR_SPECIALIST_PIPELINE", "ORCHESTRATOR_STAGED_REVIEW"):
+        monkeypatch.setenv(name, "0")
+    monkeypatch.delenv("ORCHESTRATOR_SPECIALIST_PIPELINE")
+    if review:
+        monkeypatch.setenv("ORCHESTRATOR_STAGED_REVIEW", "1")
+    for name in ("UI_MODE", "GLOBAL_AUTO_APPROVE", "AUTOPILOT_MODE"):
+        monkeypatch.setattr(orchestrator, name, False)
+    monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--ui-mode", "--confirm", "--project", str(project), "--task", task, *extra])
+    code = orchestrator.main()
+    out = capsys.readouterr().out
+    events = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    return code, json.loads((orchestrator.STATE_DIR / "latest.json").read_text(encoding="utf-8")), events, out
+
+
+@pytest.fixture
+def no_cascade(monkeypatch):
+    """Fail every agent process, and record which ones the standard cascade started."""
+    started = []
+
+    def refuse(self, prompt):
+        started.append(getattr(self, "provider", None) or " ".join(map(str, self.command)))
+        raise orchestrator.OrchestratorError("not available in this test")
+
+    monkeypatch.setattr(orchestrator.ACPProcess, "run_task", refuse)
+    monkeypatch.setattr(orchestrator, "run_ollama_fallback", lambda *a, **k: started.append("ollama-text") or {"outcome": "failed"})
+    return started
+
+
+def test_full_run_stages_everything_and_writes_nothing(project, monkeypatch, capsys, no_cascade):
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    before = disk(project)
+    Models(monkeypatch, groq=plan("a.py", "b.py", "c.txt"),
+           cohere=[fenced("a = 1"), fenced("b = 1"), patch("two", "three")])
+    code, state, events, out = orchestrate(monkeypatch, capsys, project, TASK)
+    assert code == 0 and state["status"] == "completed", out
+    assert [Path(e["path"]).name for e in events if e["type"] == "stage_file"] == ["a.py", "b.py", "c.txt"]
+    assert not no_cascade and disk(project) == before
+    assert state["workspace_check"]["changed"] is False and "Staged 3 of 3" in state["final_response"]
+    assert '"goal"' not in "".join(line for line in out.splitlines() if not line.startswith("{"))
+    log = json.loads((orchestrator.LOG_DIR / f"run-{state['run_id']}.json").read_text(encoding="utf-8"))
+    assert [a["attempt_number"] for a in log["attempts"]] == [1, 2, 3, 4]
+
+
+def test_no_plan_uses_the_cascade_but_never_ollama(project, monkeypatch, capsys, no_cascade):
+    Models(monkeypatch)
+    code, state, _, out = orchestrate(monkeypatch, capsys, project, TASK)
+    assert code == 2 and state["specialist_pipeline"]["status"] == "no_plan"
+    assert not any("ollama" in s for s in no_cascade), no_cascade
+    assert "ollama" not in {a.get("provider") for a in state["attempts"]} and "Small local models" in out
+
+
+@pytest.mark.parametrize("task, extra, review", [
+    ("Update c.txt", (), True), ("What do a.py and b.py do?", ("--chat-mode", "ask"), True),
+    (TASK, ("--execution-mode", "plan"), True), (TASK, ("--no-specialist-pipeline",), True), (TASK, (), False),
+])
+def test_other_runs_keep_the_standard_path(project, monkeypatch, capsys, no_cascade, task, extra, review):
+    monkeypatch.setattr(sp.Pipeline, "run", lambda self: pytest.fail("the pipeline started"))
+    monkeypatch.setattr(orchestrator, "run_local_chat_only", lambda *a, **k: "answer")
+    Models(monkeypatch)
+    _, state, _, _ = orchestrate(monkeypatch, capsys, project, task, *extra, review=review, only=("cline-gemini-flash",))
+    assert "specialist_pipeline" not in state and no_cascade

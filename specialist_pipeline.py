@@ -1,0 +1,951 @@
+"""Multi-file edits as an assembly line: Scout -> Architect -> Editor (one file per call) -> Verifier.
+
+Each phase goes to the free route that suits it, and each model sees only what its phase needs. Nothing here
+writes to the workspace: finished files are handed to ``Hooks.stage`` and wait for the user's review.
+
+orchestrator.py decides when to start a run and supplies everything that touches its state through ``Hooks``.
+"""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import project_tests
+import provider_policy
+import provider_streaming
+import workspace_guard
+
+DEFAULTS: Dict[str, Any] = {
+    "max_files": 8,
+    "max_brief_tokens": 3000,
+    "max_file_chars": 60_000,
+    "max_seconds": 600,
+    "scout_seconds": 30,
+    "architect_seconds": 60,
+    "editor_seconds": 100,
+    "copilot_seconds": 240,
+}
+DEFAULT_ROLES: Dict[str, List[str]] = {
+    "scout": ["cline-gemini-flash", "cline-free-router"],
+    "architect": ["cline-groq-llama3", "cline-nvidia-evaluation", "cline-gemini-flash", "copilot"],
+    "editor": ["cline-cohere-direct", "cline-cloudflare-glm47-flash", "cline-gemini-flash", "copilot"],
+    "diagnosis": ["cline-nvidia-evaluation", "cline-groq-llama3"],
+}
+# Code has about three characters per token. The project's usual estimate of four would let a brief grow too large.
+CHARS_PER_TOKEN = 3
+SCOUT_MAX_FILES = 12
+# After one of these a provider is not asked again in this run. Other failures are about one answer only.
+UNAVAILABLE = frozenset({
+    "timeout", "network_error", "auth_error", "invalid_key", "quota_exhausted", "shared_quota", "rate_limit",
+    "cooldown_active", "missing_key", "model_not_found", "transient_server_error", "exception", "blocked",
+})
+
+
+# ---------------------------------------------------------------- when to start
+
+
+_EXTENSIONS = frozenset(
+    "py pyi ipynb js jsx ts tsx mjs cjs vue svelte css scss less html htm json jsonc yaml yml toml cfg ini conf env "
+    "md rst txt sql sh bash ps1 bat cmd java kt go rs c h cpp hpp cs rb php swift scala lua r tf hcl proto graphql "
+    "xml svg csv lock gradle properties dockerfile example sample template".split()
+)
+_PLAIN_NAMES = frozenset({
+    "dockerfile", "makefile", "procfile", "license", "gemfile", "rakefile", "jenkinsfile", ".gitignore",
+    ".dockerignore", ".gitattributes", ".editorconfig", ".prettierrc", ".eslintrc",
+})
+_PRODUCTS = frozenset({
+    "node.js", "next.js", "vue.js", "react.js", "express.js", "three.js", "d3.js", "nuxt.js", "chart.js", "nest.js",
+})
+_NOT_SOURCE_DIRS = frozenset({
+    ".git", ".venv", "venv", "node_modules", "site-packages", "__pycache__", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".tox",
+})
+_PATH = r"(?<![\w@/\\.:~-])\.?[\\/]?((?:[\w.-]+[\\/])*[\w.-]*\w)"
+_COMMANDS = r"(?:python3?|py|pytest|ruff|mypy|npm|npx|node|git|pip|uv|docker|make|\.{0,2}[\\/]?[\w.\\/-]+\.exe)"
+# Parts of a request that name files without asking to change them.
+_CONTEXT_ONLY = (
+    re.compile(rf"`{_COMMANDS}\s[^`\n]*`"),
+    re.compile(rf"(?<![\w.-]){_COMMANDS}(?:\s+(?:-[\w=.-]+|[\w./\\-]+\.\w+|run|test|check|install|build))+"),
+    re.compile(
+        r"(?i)\b(?:do not|don't|never|without)\s+(?:touch|chang|modif|edit|updat|alter|remov|delet)\w*"
+        r"(?:(?![.;]\s)[^\n;])*"
+    ),
+    re.compile(r"(?i)\b(?:like|similar to|same as|as in|see|based on|according to)\s+(?:the\s+)?[`\"']?[\w.\\/-]+\.\w+"),
+    re.compile(r"(?i)[\w.\\/-]+\.\w+[`\"']?\s+(?:pass(?:es)?|fails?|is failing|succeeds?)\b"),
+)
+_WRITE_RE = re.compile(
+    r"(?i)\b(?:add|build|change|convert|create|edit|extract|fix|generate|implement|integrate|make|migrate|modify|"
+    r"move|patch|refactor|rename|replace|rewrite|save|scaffold|set up|split|update|write)\b"
+)
+_QUESTION_RE = re.compile(r"(?i)^\s*(?:what|why|how|where|which|who|when|explain|describe|summari[sz]e|is|are|does|do i)\b")
+_NO_WRITE_RE = re.compile(r"(?i)\b(?:do not|don't)\s+(?:edit|change|modify|write|touch)\s+(?:any|the)?\s*(?:files?|code|anything)\b")
+_MULTI_RE = re.compile(
+    r"(?i)\bmulti[- ]?files?\b|\b(?:multiple|several|many|two|three|four|five|six|seven|eight|[2-9])\s+"
+    r"(?:[\w-]+\s+){0,2}files\b"
+    r"|\bscaffold\s+(?:(?:a|an|the|new|full|small)\s+)*(?:[\w-]+\s+){0,3}(?:project|package|app|application|service|api|module)\b"
+    r"|\b(?:refactor|rename|migrate|change|replace|update)\b[^.\n]{0,80}\b(?:across|throughout)\s+(?:the\s+)?"
+    r"(?:whole\s+|entire\s+)?(?:project|codebase|code base|repo(?:sitory)?|workspace|package|files|modules)\b"
+)
+_OPT_OUT_RE = re.compile(r"(?i)\b(?:no|skip|without|don't use|do not use)\s+(?:the\s+)?specialist[- ]pipeline\b")
+
+
+def _looks_like_file(name: str) -> bool:
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base in _PLAIN_NAMES or base.startswith("dockerfile."):
+        return True
+    stem, dot, extension = base.rpartition(".")
+    return bool(dot and stem and extension in _EXTENSIONS)
+
+
+def requested_files(task: str, project: Path) -> List[str]:
+    """Files, existing or not, that the request asks to create or change, as relative paths in order."""
+    text = task
+    for pattern in _CONTEXT_ONLY:
+        text = pattern.sub(" ", text)
+    found: Dict[str, str] = {}
+    for match in re.finditer(_PATH, text):
+        name = match.group(1).replace("\\", "/")
+        if not _looks_like_file(name) or _NOT_SOURCE_DIRS.intersection(name.lower().split("/")):
+            continue
+        if name.lower() in _PRODUCTS and not (project / name).is_file():
+            continue
+        found.setdefault(name.lower(), name)
+    # "update src/app.py ... in app.py" is one file.
+    names = list(found.values())
+    return [n for n in names if "/" in n or not any(other.lower().endswith("/" + n.lower()) for other in names)]
+
+
+def is_multi_file_edit(task: str, project: Path) -> bool:
+    """True for a request to change two or more files. Everything else stays on the standard path."""
+    if not _WRITE_RE.search(task) or _QUESTION_RE.match(task) or _NO_WRITE_RE.search(task):
+        return False
+    return len(requested_files(task, project)) >= 2 or bool(_MULTI_RE.search(task))
+
+
+def settings_from(cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    """The config block with defaults filled in. Without the block, or with an unusable one, the pipeline is off."""
+    raw = cfg.get("specialist_pipeline")
+    raw = raw if isinstance(raw, dict) else {"enabled": False}
+    settings: Dict[str, Any] = {"enabled": raw.get("enabled", True) is True}
+    for key, default in DEFAULTS.items():
+        value = raw.get(key, default)
+        valid = isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+        settings[key] = type(default)(value) if valid else default
+    settings["max_brief_tokens"] = min(settings["max_brief_tokens"], DEFAULTS["max_brief_tokens"])
+    roles = raw.get("roles") if isinstance(raw.get("roles"), dict) else {}
+    settings["roles"] = {
+        role: [str(n) for n in roles[role]] if isinstance(roles.get(role), list) else list(names)
+        for role, names in DEFAULT_ROLES.items()
+    }
+    switch = os.environ.get("ORCHESTRATOR_SPECIALIST_PIPELINE", "").strip()
+    if switch == "0":
+        settings["enabled"] = False
+    return settings
+
+
+def should_start(task: str, project: Path, settings: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
+    if not settings["enabled"] or payload.get("specialistPipeline") is False or _OPT_OUT_RE.search(task):
+        return False
+    return is_multi_file_edit(task, project)
+
+
+# ---------------------------------------------------------------- data
+
+
+@dataclass
+class Reply:
+    """One model answer. ``edits`` is set only by an agent that edits files itself in a review copy."""
+
+    text: str = ""
+    error_category: str = ""
+    error: str = ""
+    status_code: Optional[int] = None
+    usage: Dict[str, Any] = field(default_factory=dict)
+    model: str = ""
+    edits: Optional[Dict[str, str]] = None
+
+
+@dataclass
+class Hooks:
+    """What the pipeline needs from the orchestrator."""
+
+    identity: Callable[[Dict[str, Any]], Tuple[str, str]]
+    blocked: Callable[[Dict[str, Any]], str]  # why this route may not be used now; asked before every call
+    copilot: Callable[[Dict[str, Any], str, Mapping[str, str], float], Reply]  # agent, prompt, staged files, seconds
+    start_attempt: Callable[[Dict[str, Any]], None]
+    finish_attempt: Callable[[Dict[str, Any]], None]
+    save: Callable[[], None]
+    stage: Callable[[str, str], None]
+    run_tests: Callable[[Mapping[str, str]], Optional[project_tests.TestResult]]
+    redact: Callable[[str], str]
+    now: Callable[[], str]
+
+
+@dataclass
+class PlanItem:
+    file: str
+    action: str
+    goal: str
+    verify_hint: str = ""
+    content: Optional[str] = None  # staged for review
+    draft: Optional[str] = None  # applied, but it did not pass the syntax check
+    problem: str = ""
+    editor: str = ""
+    failed: set = field(default_factory=set)  # agents that gave no usable answer for this file
+    repaired: bool = False
+
+
+@dataclass
+class Outcome:
+    """status: complete, incomplete, no_plan (use the standard cascade) or single_file (likewise)."""
+
+    status: str
+    text: str = ""
+    reason: str = ""
+
+
+# ---------------------------------------------------------------- pure helpers
+
+
+def read_text(path: Path) -> Optional[str]:
+    """Exact text of a UTF-8 file with its line endings, or None when it cannot be edited as text."""
+    try:
+        data = path.read_bytes()
+        return None if b"\0" in data[:8192] else data.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def workspace_files(project: Path, limit: int = 2000) -> List[str]:
+    """Relative paths of source files, shallow ones first."""
+    found = []
+    for path in project_tests._files(project):
+        if len(found) >= limit:
+            break
+        if not workspace_guard.is_sensitive(path):
+            found.append(path.relative_to(project).as_posix())
+    return sorted(found, key=lambda name: (name.count("/"), name.lower()))
+
+
+def outline(name: str, text: str, room: int) -> str:
+    """The whole file when it fits, otherwise its Python signatures or its first lines."""
+    text = text.replace("\r\n", "\n").strip("\n")
+    if len(text) <= room:
+        return text
+    if name.endswith((".py", ".pyi")):
+        try:
+            tree = ast.parse(text.lstrip("\ufeff"))
+        except (SyntaxError, ValueError):
+            tree = None
+        if tree is not None:
+            lines = text.split("\n")
+            kept = [
+                f"{node.lineno}: {lines[node.lineno - 1].rstrip()}"
+                for node in sorted(
+                    (n for n in ast.walk(tree) if isinstance(n, (
+                        ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom))),
+                    key=lambda n: n.lineno,
+                )
+            ]
+            text = "(outline: line number and first line of each import, class and function)\n" + "\n".join(kept)
+    if len(text) <= room:
+        return text
+    return text[:max(0, room - 20)].rsplit("\n", 1)[0] + "\n... (shortened)"
+
+
+def build_brief(project: Path, files: Sequence[str], all_files: Sequence[str], extra: str, max_tokens: int) -> str:
+    """Workspace structure and the relevant files, never longer than ``max_tokens``."""
+    room = max_tokens * CHARS_PER_TOKEN
+    listing, used = [], 0
+    for name in all_files:
+        if used + len(name) + 1 > room // 5:
+            listing.append(f"... and {len(all_files) - len(listing)} more files")
+            break
+        listing.append(name)
+        used += len(name) + 1
+    parts = ["WORKSPACE FILES:\n" + ("\n".join(listing) or "(empty workspace)")]
+    if extra.strip():
+        parts.append("CONTEXT FROM THE CHAT:\n" + extra.strip()[:room // 5])
+    left = room - sum(len(p) + 2 for p in parts)
+    texts = [(name, read_text(project / name)) for name in files]
+    # Small files first, so that the room they do not use goes to the larger ones.
+    waiting = sorted(((n, t) for n, t in texts if t is not None), key=lambda item: len(item[1]))
+    for index, (name, text) in enumerate(waiting):
+        header = f"--- {name} ({text.count(chr(10)) + 1} lines) ---\n"
+        share = left // (len(waiting) - index) - len(header) - 2
+        if share < 80:
+            continue
+        section = header + outline(name, text, share)
+        parts.append(section)
+        left -= len(section) + 2
+    return "\n\n".join(parts)[:room]
+
+
+def parse_json(text: str) -> Any:
+    """The JSON value in an answer that may have a fence or a sentence around it. Raises ValueError."""
+    text = text.strip().lstrip("\ufeff")
+    fenced = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    for candidate in ([fenced.group(1)] if fenced else []) + [text]:
+        try:
+            return json.loads(candidate)
+        except ValueError:
+            pass
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"[\[{]", text):
+        try:
+            value, _ = decoder.raw_decode(text, match.start())
+        except ValueError:
+            continue
+        if isinstance(value, dict) or (isinstance(value, list) and (not value or isinstance(value[0], (dict, str)))):
+            return value
+    raise ValueError("the answer is not valid JSON")
+
+
+def plan_path(project: Path, raw: Any) -> str:
+    """A clean path relative to the workspace. Raises ValueError for anything outside it or protected."""
+    name = str(raw or "").strip().strip("\"'`").replace("\\", "/")
+    while name.startswith("./"):
+        name = name[2:]
+    if not name or name.endswith("/"):
+        raise ValueError(f"{raw!r} is not a file path")
+    if re.match(r"[A-Za-z]:|[/~]", name) or ".." in name.split("/"):
+        raise ValueError(f"{raw!r} is outside the workspace; use a path relative to its root")
+    if re.search(r'[<>:"|?*\x00-\x1f]', name):
+        raise ValueError(f"{raw!r} is not a valid file name")
+    path = project / name
+    if not workspace_guard.is_within_workspace(path, project):
+        raise ValueError(f"{raw!r} is outside the workspace; use a path relative to its root")
+    if workspace_guard.is_sensitive(path.resolve(strict=False)) or _NOT_SOURCE_DIRS.intersection(name.lower().split("/")):
+        raise ValueError(f"{raw!r} is a protected file or folder")
+    if path.is_dir():
+        raise ValueError(f"{raw!r} is a folder")
+    return name
+
+
+def parse_plan(text: str, project: Path) -> List[PlanItem]:
+    """The Architect's checklist. Raises ValueError that says what is wrong, for the repair request."""
+    data = parse_json(text)
+    if isinstance(data, dict):
+        data = next((data[k] for k in ("plan", "files", "checklist") if isinstance(data.get(k), list)), data)
+    if not isinstance(data, list):
+        raise ValueError("the top level must be a JSON array")
+    items: Dict[str, PlanItem] = {}
+    for number, entry in enumerate(data, 1):
+        if not isinstance(entry, dict):
+            raise ValueError(f"item {number} must be an object")
+        for key in ("file", "action", "goal"):
+            if not isinstance(entry.get(key), str) or not entry[key].strip():
+                raise ValueError(f"item {number} needs a non-empty string {key!r}")
+        action = entry["action"].strip().lower()
+        if action not in {"create", "edit"}:
+            raise ValueError(f"item {number} has action {action!r}; only 'create' and 'edit' are allowed")
+        name = plan_path(project, entry["file"])
+        goal, hint = entry["goal"].strip(), str(entry.get("verify_hint") or "").strip()
+        same = items.get(name.lower())
+        if same is not None:
+            same.goal += "\n" + goal
+            continue
+        # The disk decides, not the model.
+        items[name.lower()] = PlanItem(name, "edit" if (project / name).is_file() else "create", goal, hint)
+    return list(items.values())
+
+
+def _fenced_blocks(text: str) -> List[str]:
+    blocks, current = [], None
+    for line in text.split("\n"):
+        if line.lstrip().startswith("```"):
+            if current is None:
+                current = []
+            else:
+                blocks.append("\n".join(current))
+                current = None
+        elif current is not None:
+            current.append(line)
+    return blocks
+
+
+def apply_answer(answer: str, item: PlanItem, base: Optional[str]) -> str:
+    """The file's new content. Any path in the answer is ignored: the plan alone decides what is written.
+
+    ``base`` is the current content, or None for a new file. Raises ValueError when nothing usable was sent.
+    """
+    import acp_provider_bridge as bridge
+
+    text = bridge._join_split_blocks(answer.replace("\r\n", "\n"))
+    patches = [m.group(0) for m in bridge._SEARCH_BLOCK_RE.finditer(text)]
+    if patches and base:
+        content = bridge.patch_text(base, "\n".join(patches) + "\n")
+    elif patches:
+        raise ValueError("SEARCH/REPLACE blocks were sent for a new file; the full content is needed")
+    else:
+        if item.file.lower().endswith((".md", ".rst")):
+            # The file's own code blocks are inside the outer fence.
+            whole = re.search(r"(?ms)^[ \t]*```[^\n]*\n(.*)\n[ \t]*```[ \t]*$", text)
+            blocks = [whole.group(1)] if whole else []
+        else:
+            blocks = _fenced_blocks(text)
+        if len(blocks) != 1:
+            raise ValueError(f"expected one code block with the file, found {len(blocks)}")
+        content = blocks[0].lstrip("\ufeff").rstrip() + "\n"
+        if not content.strip():
+            raise ValueError("the code block is empty")
+        if re.search(r"(?m)^(?:@@ |--- a/|\+\+\+ b/)", content) and not item.file.endswith((".diff", ".patch")):
+            raise ValueError("a unified diff was sent, which cannot be applied")
+        # A new file has nothing on disk that a short answer could lose, only an earlier draft.
+        if base and item.action == "edit" and not re.search(r"(?i)\brewrite\b|\b(?:whole|entire|full)\b|from scratch", item.goal):
+            old = [line.strip() for line in base.splitlines() if line.strip()]
+            new = {line.strip() for line in content.splitlines()}
+            if old and sum(line in new for line in old) * 2 < len(old):
+                raise ValueError("only a part of the file was sent, and it would replace all of it")
+        if base and "\r\n" in base:
+            content = content.replace("\n", "\r\n")
+    if base is not None and content == base:
+        raise ValueError("the answer changes nothing in the file")
+    return content
+
+
+def syntax_problem(name: str, new: str, old: str = "") -> str:
+    """Why this file cannot be parsed, or an empty string. Costs no tokens."""
+    lower, base = name.lower(), name.lower().rsplit("/", 1)[-1]
+    if lower.endswith((".py", ".pyi")):
+        import acp_provider_bridge as bridge
+
+        return bridge.python_problem(new, old) if lower.endswith(".py") else ""
+    text = new.lstrip("\ufeff")
+    try:
+        if lower.endswith(".json") and not base.startswith(("tsconfig", "jsconfig", "devcontainer")) and ".vscode/" not in lower:
+            json.loads(text)
+        elif lower.endswith(".toml"):
+            import tomllib
+
+            tomllib.loads(text.replace("\r\n", "\n"))
+        elif lower.endswith((".yaml", ".yml")) and "{{" not in text and "{%" not in text:
+            import yaml
+
+            for _ in yaml.parse(text):  # grammar only, so custom tags are fine
+                pass
+    except ImportError:
+        return ""  # this Python has no parser for the format
+    except Exception as exc:
+        return re.sub(r"\s+", " ", f"{type(exc).__name__}: {exc}")[:400]
+    return ""
+
+
+def staged_summary(items: Iterable[PlanItem]) -> str:
+    """One or two lines about the files that are already done, so that later ones match them."""
+    parts = []
+    for item in items:
+        if item.content is None:
+            continue
+        names = re.findall(r"(?m)^(?:async def|def|class) (\w+)", item.content) if item.file.endswith(".py") else []
+        about = "defines " + ", ".join(names[:8]) if names else re.sub(r"\s+", " ", item.goal)[:90]
+        parts.append(f"{item.file} ({about})")
+    return "; ".join(parts)[:600]
+
+
+# ---------------------------------------------------------------- prompts
+
+
+SCOUT_RULES = (
+    "You find the files that matter for a coding request. Answer with only a JSON array of at most 8 relative paths, "
+    "taken exactly from the file list, most important first. No other text."
+)
+ARCHITECT_RULES = """You are the architect of a coding pipeline. Turn the request into a checklist of file changes.
+Answer with only a JSON array, no other text:
+[{"file": "relative/path", "action": "create" or "edit", "goal": "exact scoped change", "verify_hint": "how to check it"}]
+Rules:
+- One item per file, and at most %d items, in the order they should be written: files that others depend on come first.
+- Include every file the request asks to create or change. Leave out files it names only for context.
+- Each file is written by another model that sees only that file and its goal, not the request. So put every exact name, value, version, signature and import that the file needs into its goal, in one to five sentences.
+- Paths are relative to the workspace root. Never use absolute paths or "..".
+- Only creating and editing files is possible. Do not plan commands, deletions or renames.
+- If the request does not need file changes, answer []."""
+CREATE_RULES = (
+    "You write exactly one new file. Answer with only its complete content in one fenced code block. No explanation, "
+    "no other files, no placeholders."
+)
+EDIT_FILE_RULES = """You edit exactly one existing file. Make only the change in the goal and keep everything else as it is.
+Answer with only SEARCH/REPLACE blocks for this file, no explanation:
+<<<<<<< SEARCH
+exact current lines, copied character for character
+=======
+the new lines
+>>>>>>> REPLACE
+- SEARCH holds only the lines that change plus one or two lines around them, at most 25 lines, and must match one place.
+- To insert, SEARCH for the line it goes after and repeat that line in REPLACE.
+- Use several blocks for several places. Do not use unified diffs."""
+DIAGNOSIS_RULES = (
+    "Tests fail after an edit. Name the one edited file that has to change and the smallest fix. Answer with only this "
+    'JSON object: {"file": "one of the edited files", "fix": "exact change in one to three sentences"}. '
+    'Never suggest weakening a test. If no edited file is at fault, use an empty string for "file".'
+)
+
+
+# ---------------------------------------------------------------- the run
+
+
+class Pipeline:
+    def __init__(
+        self, project: Path, task: str, settings: Mapping[str, Any], agents: Sequence[Dict[str, Any]],
+        state: Dict[str, Any], hooks: Hooks, extra_context: str = "",
+    ):
+        self.project = Path(project).resolve()
+        self.task, self.settings, self.state, self.hooks = task, settings, state, hooks
+        self.extra_context = extra_context
+        self.agents = {str(a.get("name")): a for a in agents}
+        self.items: List[PlanItem] = []
+        self.dropped: List[str] = []
+        self.unavailable: Dict[str, str] = {}
+        self.stopped = False  # the user refused an action, so nothing more may be started
+        self.test_result: Optional[project_tests.TestResult] = None
+        self.deadline = time.monotonic() + settings["max_seconds"]
+        self.info: Dict[str, Any] = {"status": "running", "phases": {}, "plan": []}
+        state["specialist_pipeline"] = self.info
+        self._env: Optional[Dict[str, str]] = None
+
+    # ---- routes
+
+    def routes(self, role: str) -> List[Dict[str, Any]]:
+        """This role's agents that are in the zero-cost lineup. A local model is never one of them."""
+        found = [self.agents[name] for name in self.settings["roles"][role] if name in self.agents]
+        return [a for a in found if self.hooks.identity(a)[0].lower() != "ollama" and not a.get("local_only")]
+
+    def ready(self) -> bool:
+        return bool(self.routes("architect") and self.routes("editor"))
+
+    def _seconds_left(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def _call(self, agent: Dict[str, Any], phase: str, messages: List[Dict[str, str]], seconds: float,
+              file: str = "", staged: Optional[Mapping[str, str]] = None) -> Optional[Reply]:
+        """One recorded model call, or None when the route may not or cannot be used now."""
+        provider, model = self.hooks.identity(agent)
+        name, label = str(agent.get("name")), str(agent.get("label") or agent.get("name"))
+        if self.stopped or provider in self.unavailable or self._seconds_left() < 5:
+            return None
+        attempt: Dict[str, Any] = {
+            "attempt_number": len(self.state["attempts"]) + 1, "agent": name, "label": label, "provider": provider,
+            "model_id": model, "phase": phase, "file": file or None, "started_at": self.hooks.now(), "response": "",
+        }
+        why = self.hooks.blocked(agent) or self._too_large(provider, messages)
+        if why:
+            # A route that is too small for one prompt may still take the next one.
+            if not why.startswith("Needs"):
+                self.unavailable[provider] = why
+            attempt.update(outcome="skipped_not_suitable", error=self.hooks.redact(why), finished_at=self.hooks.now())
+            self.state["attempts"].append(attempt)
+            self.hooks.save()
+            return None
+        self.hooks.start_attempt(attempt)
+        started = time.monotonic()
+        seconds = min(self.settings["copilot_seconds"] if provider == "github" else seconds, self._seconds_left())
+        try:
+            if provider == "github":
+                prompt = "\n\n".join(m["content"] for m in messages)
+                reply = self.hooks.copilot(agent, prompt, staged or {}, seconds)
+            else:
+                reply = self._ask_provider(provider, model, messages, seconds)
+        except Exception as exc:  # any adapter failure only means that the next route is tried
+            category = "missing_key" if isinstance(exc, ValueError) else "exception"
+            if type(exc).__name__ == "ProviderCooldownError":
+                category = "cooldown_active"
+            reply = Reply(error_category=category, error=str(exc))
+        if not reply.error_category and not reply.text.strip() and not reply.edits:
+            reply.error_category, reply.error = "empty_response", f"{label} returned no answer"
+        used = provider_streaming.normalize_usage(reply.usage)
+        chars = sum(len(m["content"]) for m in messages)
+        guess = (provider_streaming.estimate_tokens(chars), provider_streaming.estimate_tokens(len(reply.text)))
+        inp, out, total = used or (*guess, sum(guess))
+        attempt.update(
+            outcome="failed" if reply.error_category else "complete",
+            model_id=reply.model or model,
+            response=self.hooks.redact(reply.text)[:4000],
+            error=self.hooks.redact(reply.error)[:400] or None,
+            error_category=reply.error_category or None,
+            error_summary=self.hooks.redact(reply.error)[:400] or None,
+            status_code=reply.status_code,
+            finished_at=self.hooks.now(),
+            duration_seconds=round(time.monotonic() - started, 3),
+            tokens={"input": inp, "output": out, "total": total, "estimated": used is None},
+            provider_usage_metadata=[{"kind": "usage", **reply.usage}] if used else [],
+            model_request_sent=True, agent_response_received=bool(reply.text.strip()), staged_files=[],
+        )
+        self.stopped = reply.error_category == "user_denied"
+        if reply.error_category in UNAVAILABLE or (reply.status_code or 0) in {401, 402, 403, 404, 429}:
+            self.unavailable[provider] = reply.error or reply.error_category
+        phase_info = self.info["phases"].setdefault(
+            phase, {"calls": 0, "seconds": 0.0, "input_tokens": 0, "output_tokens": 0, "routes": []})
+        phase_info["calls"] += 1
+        phase_info["seconds"] = round(phase_info["seconds"] + attempt["duration_seconds"], 3)
+        phase_info["input_tokens"] += inp
+        phase_info["output_tokens"] += out
+        route = provider_policy.route_label(provider, attempt["model_id"])
+        if route not in phase_info["routes"]:
+            phase_info["routes"].append(route)
+        self.hooks.finish_attempt(attempt)
+        return reply
+
+    def _too_large(self, provider: str, messages: List[Dict[str, str]]) -> str:
+        limit = provider_policy.TOKENS_PER_MINUTE.get(provider)
+        if not limit:
+            return ""
+        import acp_provider_bridge as bridge
+
+        need = provider_streaming.estimate_tokens(sum(len(m["content"]) for m in messages)) + bridge.REPLY_RESERVE_TOKENS
+        return f"Needs about {need} tokens and {provider.title()} allows {limit} a minute" if need > limit else ""
+
+    def _ask_provider(self, provider: str, model: str, messages: List[Dict[str, str]], seconds: float) -> Reply:
+        import acp_provider_bridge as bridge
+
+        if self._env is None:
+            self._env = bridge.load_env()
+        with provider_streaming.stream_limits(seconds), provider_streaming.hidden_text():
+            raw = bridge.call_provider_messages(provider, model, messages, self._env, timeout=max(3, int(seconds)))
+        result = bridge._coerce_provider_result(raw, provider, model)
+        category, error = result.error_category or "", result.error_summary or ""
+        if not category and bridge._is_token_depleted(result.finish_reason):
+            category, error = "token_depleted", "The answer was cut off at the output limit"
+        return Reply(result.text or "", category, error, result.status_code, result.usage or {}, result.model or model)
+
+    def _fail_last(self, reason: str) -> None:
+        """The last call worked, but its answer could not be used."""
+        attempt = self.state["attempts"][-1]
+        attempt.update(outcome="failed", error_category="unusable_answer", error=self.hooks.redact(reason)[:400],
+                       error_summary=self.hooks.redact(reason)[:400])
+        self.hooks.save()
+
+    @staticmethod
+    def _step(label: str, detail: str = "") -> provider_streaming.Step:
+        return provider_streaming.Step("pipeline", label, detail)
+
+    def _who(self, agent: Dict[str, Any]) -> str:
+        provider = self.hooks.identity(agent)[0]
+        return {"github": "Copilot", "nvidia": "NVIDIA", "openrouter": "OpenRouter"}.get(provider, provider.title())
+
+    # ---- phase 1
+
+    def scout(self) -> str:
+        every = workspace_files(self.project)
+        by_name = {name.lower(): name for name in every}
+        named = requested_files(self.task, self.project)
+        started = time.monotonic()
+        if len(named) >= 2:
+            step = self._step("Scout: reading the named files", ", ".join(named))
+            files, how = [by_name[n.lower()] for n in named if n.lower() in by_name], "local"
+        else:
+            step = self._step("Scout: finding the relevant files")
+            files, how = self._ask_scout(every, by_name)
+        brief = build_brief(self.project, files[:SCOUT_MAX_FILES], every, self.extra_context, self.settings["max_brief_tokens"])
+        self.info["scout"] = {
+            "source": how, "files": files, "brief_tokens": len(brief) // CHARS_PER_TOKEN,
+            "seconds": round(time.monotonic() - started, 3),
+        }
+        self.hooks.save()
+        step.finish("done", f"{len(files)} files read, brief of about {len(brief) // CHARS_PER_TOKEN} tokens ({how})")
+        return brief
+
+    def _ask_scout(self, every: List[str], by_name: Dict[str, str]) -> Tuple[List[str], str]:
+        listing = "\n".join(every)[:self.settings["max_brief_tokens"] * CHARS_PER_TOKEN]
+        messages = [
+            {"role": "system", "content": SCOUT_RULES},
+            {"role": "user", "content": f"REQUEST:\n{self.task[:6000]}\n\nFILE LIST:\n{listing or '(empty workspace)'}"},
+        ]
+        for agent in self.routes("scout") if every else []:
+            reply = self._call(agent, "scout", messages, self.settings["scout_seconds"])
+            if reply is None or reply.error_category:
+                continue
+            try:
+                names = parse_json(reply.text)
+                if isinstance(names, dict):
+                    names = next(v for v in names.values() if isinstance(v, list))
+                picked = [by_name[n] for n in (str(x).replace("\\", "/").lower() for x in names) if n in by_name]
+            except (ValueError, StopIteration, TypeError):
+                picked = []
+            if picked:
+                return list(dict.fromkeys(picked)), self._who(agent)
+            self._fail_last("The answer named no file of this workspace")
+        # Without a model: files whose name or folder is mentioned, then the project's own description.
+        words = {w for w in re.findall(r"[a-z][a-z0-9]{2,}", self.task.lower())}
+        likely = [n for n in every if words.intersection(re.findall(r"[a-z][a-z0-9]{2,}", n.lower().rsplit(".", 1)[0]))]
+        basics = [n for n in every if n.lower() in {"readme.md", "pyproject.toml", "package.json", "main.py", "app.py"}]
+        return list(dict.fromkeys([*likely[:8], *basics])), "local"
+
+    # ---- phase 2
+
+    def architect(self, brief: str) -> str:
+        """Fill ``self.items``. Returns why there is no plan, or an empty string."""
+        limit = self.settings["max_files"]
+        rules = ARCHITECT_RULES % limit
+        messages = [
+            {"role": "system", "content": rules},
+            {"role": "user", "content": f"REQUEST:\n{self.task}\n\n{brief}"},
+        ]
+        step = self._step("Architect: planning the files")
+        why = "no architect is available"
+        for agent in self.routes("architect"):
+            ask = messages
+            for _ in range(2):  # the answer, and one repair of it
+                reply = self._call(agent, "architect", ask, self.settings["architect_seconds"])
+                if reply is None:
+                    break
+                if reply.error_category:
+                    why = reply.error or reply.error_category
+                    break
+                try:
+                    plan = parse_plan(reply.text, self.project)
+                except ValueError as exc:
+                    why = str(exc)
+                    self._fail_last(f"Plan rejected: {why}")
+                    # Without the brief, so that both requests fit in Groq's limit for one minute.
+                    ask = [
+                        {"role": "system", "content": rules},
+                        {"role": "user", "content": (
+                            f"REQUEST:\n{self.task[:6000]}\n\nYour last answer was rejected: {why}\n\nLAST ANSWER:\n"
+                            f"{reply.text[:4000]}\n\nSend the corrected JSON array only.")},
+                    ]
+                    continue
+                self.items, self.dropped = plan[:limit], [i.file for i in plan[limit:]]
+                self.info["architect"] = provider_policy.route_label(*self.hooks.identity(agent))
+                self._save_plan()
+                step.label = f"Architect: {len(self.items)} files planned"
+                step.finish("done", f"{', '.join(i.file for i in self.items)} ({self._who(agent)})")
+                return ""
+        step.finish("error", self.hooks.redact(why)[:200])
+        return why
+
+    def _save_plan(self) -> None:
+        self.info["plan"] = [
+            {"file": i.file, "action": i.action, "goal": self.hooks.redact(i.goal)[:1000], "verify_hint": i.verify_hint[:300],
+             "status": "staged" if i.content is not None else "open", "editor": i.editor or None,
+             "problem": self.hooks.redact(i.problem)[:300] or None, "repaired": i.repaired}
+            for i in self.items
+        ]
+        self.hooks.save()
+
+    # ---- phase 3
+
+    def _path(self, item: PlanItem) -> str:
+        return str(self.project / item.file)
+
+    def staged(self) -> Dict[str, str]:
+        return {self._path(i): i.content for i in self.items if i.content is not None}
+
+    def _original(self, item: PlanItem) -> Optional[str]:
+        return read_text(self.project / item.file) if (self.project / item.file).is_file() else None
+
+    def edit(self, item: PlanItem, routes: Sequence[Dict[str, Any]], phase: str, title: str, problem: str = "") -> bool:
+        """Get one usable answer for one file. True when it is staged; a broken one is kept as a draft."""
+        original = self._original(item)
+        if original is None and (self.project / item.file).is_file():
+            item.problem = "it is not a UTF-8 text file"
+            return False
+        base = item.content if item.content is not None else item.draft if item.draft is not None else original
+        messages = self._edit_messages(item, base, problem)
+        for agent in routes:
+            name, provider = str(agent.get("name")), self.hooks.identity(agent)[0]
+            if provider != "github" and len(base or "") > self.settings["max_file_chars"]:
+                item.problem = item.problem or "it is too large to send to a model"
+                continue
+            step = self._step(f"{title} {item.file}", self._who(agent))
+            others = self.staged()
+            if base is not None and base != original:
+                others[self._path(item)] = base
+            reply = self._call(agent, phase, messages, self.settings["editor_seconds"], item.file, others)
+            if reply is None:
+                step.finish("warning", f"{self._who(agent)} is not available")
+                continue
+            attempt = self.state["attempts"][-1]
+            try:
+                if reply.error_category:
+                    raise ValueError(reply.error or reply.error_category)
+                content = self._copilot_edit(reply.edits, item) if reply.edits is not None else apply_answer(
+                    reply.text, item, base)
+            except ValueError as exc:
+                item.failed.add(name)
+                item.problem = self.hooks.redact(str(exc))
+                if not reply.error_category:
+                    self._fail_last(str(exc))
+                step.finish("error", f"{self._who(agent)}: {item.problem}"[:200])
+                continue
+            broken = syntax_problem(item.file, content, original or "")
+            item.editor = self._who(agent)
+            if broken:
+                if item.content is None:
+                    item.draft = content
+                item.problem = broken
+                attempt["syntax_error"] = self.hooks.redact(broken)[:400]
+                step.finish("warning", f"{self._who(agent)}: the result has a syntax error")
+                self._save_plan()
+                return False
+            item.content, item.draft, item.problem = content, None, ""
+            attempt["staged_files"], attempt["file_editing_verified"] = [self._path(item)], True
+            self.hooks.stage(self._path(item), content)
+            self._save_plan()
+            step.finish("done", self._who(agent))
+            return True
+        self._save_plan()
+        return False
+
+    def _copilot_edit(self, edits: Mapping[str, str], item: PlanItem) -> str:
+        """Only the planned file counts; anything else it changed in its copy is left there."""
+        wanted = os.path.normcase(self._path(item))
+        content = next((text for path, text in edits.items() if os.path.normcase(path) == wanted), None)
+        if content is None:
+            raise ValueError("Copilot made no change to this file")
+        return content
+
+    def _edit_messages(self, item: PlanItem, base: Optional[str], problem: str) -> List[Dict[str, str]]:
+        parts = [f"FILE: {item.file}", f"GOAL:\n{item.goal}"]
+        done = staged_summary(i for i in self.items if i is not item)
+        if done:
+            parts.append(f"ALREADY DONE IN THIS RUN: {done}")
+        if problem:
+            parts.append(f"PROBLEM TO FIX NOW:\n{problem}")
+        if base:
+            parts.append("CURRENT CONTENT:\n" + base.replace("\r\n", "\n"))
+        return [
+            {"role": "system", "content": EDIT_FILE_RULES if base else CREATE_RULES},
+            {"role": "user", "content": "\n\n".join(parts)},
+        ]
+
+    def edit_all(self) -> None:
+        for number, item in enumerate(self.items, 1):
+            if self.stopped or self._seconds_left() < 5:
+                item.problem = "you stopped the run" if self.stopped else "the time limit for this run was reached"
+                continue
+            self.edit(item, self.routes("editor"), "editor", f"Editor [{number}/{len(self.items)}]")
+
+    # ---- phase 4
+
+    def _repair_routes(self, item: PlanItem) -> List[Dict[str, Any]]:
+        """The Editor again, or Copilot first when the primary editor already failed on this file."""
+        routes = self.routes("editor")
+        if routes and str(routes[0].get("name")) in item.failed:
+            routes.sort(key=lambda a: (self.hooks.identity(a)[0] != "github", str(a.get("name")) in item.failed))
+        return routes
+
+    def _repair(self, item: PlanItem, problem: str) -> bool:
+        if item.repaired or self._seconds_left() < 5:
+            return False
+        item.repaired = True
+        return self.edit(item, self._repair_routes(item), "repair", "Repair:", problem)
+
+    def verify(self) -> None:
+        step = self._step("Verifier: checking the files")
+        missing = [i for i in self.items if i.content is None and i.draft is None]
+        broken = [i for i in self.items if i.draft is not None]
+        self.info["verifier"] = {
+            "missing": [i.file for i in missing], "syntax_errors": [i.file for i in broken],
+        }
+        found = [f"{i.file}: not edited" for i in missing] + [f"{i.file}: syntax error" for i in broken]
+        step.finish("warning" if found else "done", "; ".join(found) or "All planned files are staged and parse")
+        for item in missing + broken:
+            what = "The last answer had a syntax error" if item.draft is not None else "The last answer could not be used"
+            self._repair(item, f"{what}: {item.problem}")
+
+        self._run_tests()
+        if self.test_result is not None and self.test_result.status == "failed":
+            item, fix = self._diagnose(self.test_result)
+            if item is not None and self._repair(item, fix):
+                self._run_tests()
+        self._save_plan()
+
+    def _run_tests(self) -> None:
+        staged = self.staged()
+        if not staged:
+            return
+        self.test_result = self.hooks.run_tests(staged)
+        result = self.test_result
+        if result is not None:
+            self.info["verifier"]["tests"] = {
+                "status": result.status, "command": result.command, "summary": result.summary,
+                "seconds": round(result.seconds, 1),
+            }
+
+    def _diagnose(self, result: project_tests.TestResult) -> Tuple[Optional[PlanItem], str]:
+        """The one staged file to repair for these failures, and what to tell its editor."""
+        done = {i.file.lower(): i for i in self.items if i.content is not None and not i.repaired}
+        output = self.hooks.redact(result.output)
+        note = f"The project's tests fail with this change: {result.summary}\n{output[-1500:]}"
+        if not done:
+            return None, ""
+        messages = [
+            {"role": "system", "content": DIAGNOSIS_RULES},
+            {"role": "user", "content": "EDITED FILES:\n" + "\n".join(
+                f"- {i.file}: {i.goal[:300]}" for i in done.values()) + f"\n\nTEST OUTPUT:\n{output}"},
+        ]
+        for agent in self.routes("diagnosis"):
+            reply = self._call(agent, "diagnosis", messages, self.settings["architect_seconds"])
+            if reply is None or reply.error_category:
+                continue
+            try:
+                found = parse_json(reply.text)
+                name = str(found["file"]).replace("\\", "/").strip().lower()
+                fix = str(found.get("fix") or "")
+            except (ValueError, KeyError, TypeError, AttributeError):
+                self._fail_last("The diagnosis was not valid JSON")
+                continue
+            if not name:
+                return None, ""
+            if name in done:
+                return done[name], f"{note}\n\nSUGGESTED FIX: {fix[:1000]}"
+            self._fail_last("The diagnosis named a file that was not edited")
+        # Without a diagnosis, repair only when the output leaves no doubt about the file.
+        text = result.full_output or result.output
+        blamed = [i for i in done.values() if i.file in text.replace("\\", "/")]
+        blamed = blamed or ([*done.values()] if len(done) == 1 else [])
+        return (blamed[0], note) if len(blamed) == 1 else (None, "")
+
+    # ---- all phases
+
+    def run(self) -> Outcome:
+        started = time.monotonic()
+        outcome = self._run()
+        self.info["status"], self.info["seconds"] = outcome.status, round(time.monotonic() - started, 1)
+        self.hooks.save()
+        return outcome
+
+    def _run(self) -> Outcome:
+        why = self.architect(self.scout())
+        if self.stopped:
+            return Outcome("incomplete", "Stopped because you did not approve an action. Nothing was changed.")
+        if why or not self.items:
+            return Outcome("no_plan", reason=why or "the plan is empty")
+        if len(self.items) < 2:
+            return Outcome("single_file", reason="the plan has fewer than two files")
+        self.edit_all()
+        self.verify()
+        done = [i for i in self.items if i.content is not None]
+        tests_fail = self.test_result is not None and self.test_result.status == "failed"
+        complete = len(done) == len(self.items) and not self.dropped and not tests_fail
+        return Outcome("complete" if complete else "incomplete", self.hooks.redact(self._summary(done)))
+
+    def _summary(self, done: List[PlanItem]) -> str:
+        lines = [f"Staged {len(done)} of {len(self.items) + len(self.dropped)} files for your review.", ""]
+        lines += [
+            f"- `{i.file}`: {'created' if i.action == 'create' else 'edited'} by {i.editor}"
+            + (", then repaired once" if i.repaired and not i.problem else "") for i in done
+        ]
+        open_items = [i for i in self.items if i.content is None]
+        if open_items or self.dropped:
+            lines += ["", "Not done:"]
+            lines += [f"- `{i.file}`: {i.problem.splitlines()[0][:200] if i.problem else 'no editor was available'}"
+                      for i in open_items]
+            lines += [f"- `{name}`: over the limit of {len(self.items)} files in one run" for name in self.dropped]
+        planned = {i.file.lower() for i in self.items} | {name.lower() for name in self.dropped}
+        unplanned = [n for n in requested_files(self.task, self.project)
+                     if not any(p == n.lower() or p.endswith("/" + n.lower()) for p in planned)]
+        if unplanned:
+            lines += ["", "Also named in the request, but left unchanged: " + ", ".join(f"`{n}`" for n in unplanned) + "."]
+        if self.test_result is not None:
+            lines += ["", project_tests.describe(self.test_result)]
+        if open_items or self.dropped:
+            lines += ["", "Next: review the staged files, then ask only for what is still missing." if done
+                      else "Nothing was changed. Try again in a few minutes."]
+        return "\n".join(lines)

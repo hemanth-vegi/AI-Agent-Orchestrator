@@ -85,6 +85,7 @@ except ImportError:
 
 import project_tests
 import provider_streaming
+import specialist_pipeline
 
 try:
     import provider_policy
@@ -2684,6 +2685,7 @@ class ACPProcess:
     tool_cycle_count: int = 0
     read_only: bool = False
     review_copy: project_tests.ReviewCopy | None = None  # set while the agent works in a copy
+    show_output: bool = True  # False when the caller shows the text and the edits itself
     absolute_deadline: float | None = None
     approved_scratch_workspace: Path | None = None
     require_permission_callback: bool = False
@@ -3514,14 +3516,15 @@ class ACPProcess:
                                     self.staged_contents[p_str] = str(ev_obj.get("content") or "")
                             except Exception:
                                 pass
-                        _print_agent_text(chunk)
+                        if self.show_output:
+                            _print_agent_text(chunk)
                     else:
                         sanitized_chunk = re.sub(r"@@(?:READ|LIST):[^@\r\n]*@@", "", chunk)
                         sanitized_chunk = re.sub(r"(?m)^\s*(?:<<<<<<<|>>>>>>>)\s*END\s*$\r?\n?", "", sanitized_chunk)
                         sanitized_chunk = self._real_paths(sanitized_chunk)
                         if sanitized_chunk:
                             self.text_chunks.append(sanitized_chunk)
-                            if not (UI_MODE and _PROVIDER_ERROR_MARKER_RE.search(sanitized_chunk)):
+                            if self.show_output and not (UI_MODE and _PROVIDER_ERROR_MARKER_RE.search(sanitized_chunk)):
                                 # The UI shows each failure as an event. Printed here, an early failure
                                 # would look like the reason the whole run ended.
                                 _print_agent_text(sanitized_chunk)
@@ -3893,10 +3896,8 @@ class ReviewCopyProcess(ACPProcess):
             if path not in self.staged_files:
                 self.staged_files.append(path)
             self.staged_contents[path] = content
-            if UI_MODE:
-                _end_ui_line()
-                print(json.dumps({"type": "stage_file", "path": path, "content": content, "tool": "write_to_file"},
-                                 ensure_ascii=False), flush=True)
+            if self.show_output:
+                _emit_stage_file(path, content)
 
 
 class ClineCLIProcess:
@@ -5805,6 +5806,14 @@ def _end_ui_line() -> None:
     _ui_midline = False
 
 
+def _emit_stage_file(path: str, content: str) -> None:
+    """Hand one edited file to the extension's review."""
+    if UI_MODE:
+        _end_ui_line()
+        print(json.dumps({"type": "stage_file", "path": path, "content": content, "tool": "write_to_file"},
+                         ensure_ascii=False), flush=True)
+
+
 def _emit_ui_event(payload: dict[str, Any]) -> None:
     """Emit a single-line JSON telemetry event when running in UI_MODE."""
     if not UI_MODE:
@@ -6000,6 +6009,138 @@ def _find_next_eligible_agent(
                 continue
         return cand
     return None
+
+
+def make_pipeline_hooks(
+    *, state: dict[str, Any], cfg: dict[str, Any], project: Path, circuit_store: Any, auto_approve: bool,
+    run_tests: Callable[[Any], Any],
+) -> specialist_pipeline.Hooks:
+    """Connect the specialist pipeline to this run's cost policy, cooldowns, saved state and review."""
+
+    def identity(agent: dict[str, Any]) -> tuple[str, str]:
+        return get_agent_route_identity(agent)[:2]
+
+    def quota_group(provider: str) -> str | None:
+        spec = provider_policy.PROVIDERS.get(provider.lower())
+        return spec.quota_group if spec else None
+
+    def blocked(agent: dict[str, Any]) -> str:
+        """Checked again before every call, and any doubt means no."""
+        provider, model = identity(agent)
+        try:
+            if provider == "github":
+                agent = {**agent, "included_allowance_verified": False, "remaining_included_requests": 0,
+                         **provider_policy.copilot_allowance(STATE_DIR, max_age=60)}
+            eligible, reason = is_zero_cost_agent(agent, cfg)
+        except Exception as exc:
+            eligible, reason = False, f"The zero-cost check failed: {exc}"
+        if eligible is not True:
+            return reason or "The route is not confirmed as free"
+        if circuit_store is not None:
+            is_open, remaining, why, _detail = circuit_store.remaining_seconds(provider, model, quota_group(provider))
+            if is_open:
+                return f"Cooldown is open: {why} ({int(remaining)}s remaining)"
+        return ""
+
+    def copilot(agent: dict[str, Any], prompt: str, staged: Any, seconds: float) -> specialist_pipeline.Reply:
+        cmd, error = resolve_command(agent)
+        if error or not cmd:
+            raise OrchestratorError(error or "Could not resolve the Copilot command")
+        client = ReviewCopyProcess(
+            [*cmd, *COPILOT_REVIEW_ARGS], project, staged=dict(staged), auto_approve=auto_approve,
+            timeout=max(10, int(min(seconds, float(agent.get("timeout_seconds", 300))))),
+        )
+        client.show_output = False
+        result = client.run_task(prompt)
+        used = _extract_token_usage(result.get("usage"), result.get("metering"))
+        reply = specialist_pipeline.Reply(
+            text=str(result.get("text") or ""),
+            error_category=str(result.get("error_category") or ""),
+            error=str(result.get("error_summary") or ""),
+            status_code=result.get("status_code"),
+            usage=dict(zip(("prompt_tokens", "completion_tokens", "total_tokens"), used)) if used else {},
+            edits=dict(client.staged_contents),
+        )
+        if result.get("user_denied") or result.get("approval_pending"):
+            reply.error_category, reply.error = "user_denied", "You did not approve a Copilot action"
+        return reply
+
+    def start_attempt(attempt: dict[str, Any]) -> None:
+        name, provider, model = attempt["agent"], attempt["provider"], attempt["model_id"]
+        state.update(
+            active_agent=name, active_agent_label=attempt["label"], active_agent_provider=provider,
+            active_agent_model_id=model, active_attempt_number=attempt["attempt_number"],
+            active_agent_started_at=attempt["started_at"], status="running",
+        )
+        _emit_ui_event({
+            "type": "active_model", "agent": name, "label": attempt["label"], "provider": provider, "model": model,
+        })
+        record_event(state, "agent_attempt_starting", agent_name=name, provider=provider, model_id=model,
+                     attempt_number=attempt["attempt_number"], sanitized_reason=attempt["phase"])
+
+    def finish_attempt(attempt: dict[str, Any]) -> None:
+        name, provider, model = attempt["agent"], attempt["provider"], attempt["model_id"]
+        category = attempt["error_category"]
+        if circuit_store is not None:
+            if not category:
+                circuit_store.record_success(provider, model, quota_group(provider))
+            elif category in specialist_pipeline.UNAVAILABLE - {"cooldown_active", "missing_key", "blocked"}:
+                attempt["circuit_breaker"] = circuit_store.record_failure(
+                    provider, model,
+                    f"[PROVIDER_ERROR category={category} status={attempt['status_code']}]\n{attempt['error']}",
+                    quota_group(provider),
+                )
+        state["attempts"].append(attempt)
+        for key in ("active_agent", "active_agent_label", "active_agent_provider", "active_agent_model_id",
+                    "active_attempt_number", "active_agent_started_at"):
+            state.pop(key, None)
+        record_event(state, "agent_attempt_failed" if category else "agent_attempt_completed", agent_name=name,
+                     provider=provider, model_id=model, attempt_number=attempt["attempt_number"],
+                     duration_seconds=attempt["duration_seconds"], sanitized_reason=attempt["error"])
+
+    return specialist_pipeline.Hooks(
+        identity=identity, blocked=blocked, copilot=copilot, start_attempt=start_attempt,
+        finish_attempt=finish_attempt, save=lambda: save_state(state), stage=_emit_stage_file, run_tests=run_tests,
+        redact=lambda text: redacted_error(str(text or "")), now=now_iso,
+    )
+
+
+def run_specialist_pipeline(
+    pipeline: specialist_pipeline.Pipeline, state: dict[str, Any], project: Path
+) -> tuple[int | None, str]:
+    """Run it and record the end of the run. (None, status) means that the standard cascade should take over."""
+    before: dict[str, Any] = {}
+    # Hashing a large workspace takes seconds, and nothing in this process writes to it meanwhile.
+    scan = threading.Thread(target=lambda: before.update(capture_workspace_state(project)), daemon=True)
+    scan.start()
+    outcome = pipeline.run()
+    if outcome.status in {"no_plan", "single_file"}:
+        return None, outcome.status
+    scan.join()
+    changed, what, uncertain = detect_workspace_changes(before, capture_workspace_state(project))
+    text, complete = outcome.text, outcome.status == "complete"
+    state["workspace_check"] = {"changed": changed and not uncertain, "uncertain": uncertain, "detail": redacted_error(what)}
+    if changed and not uncertain:
+        complete = False
+        text += f"\n\nWarning: files in the workspace changed on disk during this run. {redacted_error(what)}."
+    state["final_response"] = text
+    if UI_MODE:
+        _print_agent_text(f"\n\n{text}\n")
+    else:
+        print(f"\n{text}")
+    if complete:
+        state["status"], state["completed_at"] = "completed", now_iso()
+    else:
+        state["finished_at"] = now_iso()
+        if pipeline.stopped:
+            state["status"] = "stopped_by_user_denial"
+        elif pipeline.staged():
+            state["status"] = "needs_user"
+        else:
+            state["status"] = "all_agents_failed"
+            record_terminal_failure(state)
+    record_event(state, "run_completed" if complete else "run_stopped", current_status=state["status"])
+    return (0 if complete else 2), outcome.status
 
 
 def run(args: argparse.Namespace) -> int:
@@ -6216,7 +6357,10 @@ def run(args: argparse.Namespace) -> int:
         task = (payload.get("task") or args.task or state.get("original_task") or "").strip()
         if not task:
             raise OrchestratorError("Resume task is empty")
-        prior_names = [str(a.get("agent", "unknown")) for a in state["attempts"] if a.get("agent")]
+        # A specialist pipeline attempt was one step of the work, so that agent may still take the whole task.
+        prior_names = [
+            str(a.get("agent", "unknown")) for a in state["attempts"] if a.get("agent") and not a.get("phase")
+        ]
         if not UI_MODE:
             print("\nResuming saved run:", state.get("run_id", "(unknown)"))
             print("Previously attempted agents will be skipped:", ", ".join(prior_names) or "none")
@@ -6464,7 +6608,7 @@ def run(args: argparse.Namespace) -> int:
     def prompt_for(for_provider: str) -> str:
         return compose_prompt(
             task,
-            state["attempts"],
+            [a for a in state["attempts"] if not a.get("phase")],
             last_snapshot,
             project,
             original_task=state.get("original_task"),
@@ -6600,6 +6744,50 @@ def run(args: argparse.Namespace) -> int:
         search=resolution_source != "explicit_destination",
         timeout=test_timeout,
     )
+
+    pipeline_settings = specialist_pipeline.settings_from(cfg)
+    multi_file_run = bool(getattr(args, "resume", False) and state.get("specialist_pipeline"))
+    if (
+        not read_only
+        and not is_evaluation_run
+        and not requested_agent
+        and not preferred_agent
+        and not getattr(args, "resume", False)
+        and not getattr(args, "no_specialist_pipeline", False)
+        and not is_untitled
+        and resolution_source != "explicit_destination"
+        and os.environ.get("ORCHESTRATOR_STAGED_REVIEW") == "1"
+        # An unsaved editor buffer needs the user's consent for each agent, which the cascade below asks for.
+        and (auto_approve or not active_editor_buffer_included)
+        and specialist_pipeline.should_start(task, project, pipeline_settings, payload)
+    ):
+        def test_staged(staged: Any) -> project_tests.TestResult | None:
+            result = edit_tests.check(staged, []) if tests_enabled else None
+            if result is not None:
+                finish_test_step(result)
+            return result
+
+        recent = [
+            f"{m.get('role', 'user')}: {str(m.get('content', ''))[:600]}"
+            for m in conversation_history[-3:] if isinstance(m, dict)
+        ]
+        pipeline = specialist_pipeline.Pipeline(
+            project, task, pipeline_settings, agents, state,
+            make_pipeline_hooks(
+                state=state, cfg=cfg, project=project, circuit_store=circuit_store if enable_circuit_breaker else None,
+                auto_approve=auto_approve, run_tests=test_staged,
+            ),
+            "\n".join([*recent, context_block or ""]),
+        )
+        if pipeline.ready():
+            exit_code, pipeline_status = run_specialist_pipeline(pipeline, state, project)
+            if exit_code is not None:
+                return exit_code
+            multi_file_run = pipeline_status == "no_plan"
+            provider_streaming.Step("route", "Using the standard agents", "The Architect made no plan for several files").finish()
+    if multi_file_run:
+        agents = [a for a in agents if get_agent_route_identity(a)[0].lower() != "ollama"]
+        local_skipped = "Small local models are not used for requests that cover several files"
 
     agent_idx = 0
     syntax_repair_attempts = 0
@@ -8202,6 +8390,7 @@ def main() -> int:
     parser.add_argument("--permissions", choices=["manual", "safe_auto"], default="manual", help="Permission policy: manual or safe_auto")
     parser.add_argument("--agent", help="Run only this named, zero-cost-eligible agent; disables cross-agent fallback. Cannot be combined with --resume.")
     parser.add_argument("--evaluate-provider", choices=["nvidia"], help="Run a dedicated evaluation for the specified provider (must be combined with --agent and --project)")
+    parser.add_argument("--no-specialist-pipeline", action="store_true", help="Use the standard cascade for multi-file edits too")
     parser.add_argument("--resume", action="store_true", help="Resume state/latest.json and skip agents already attempted")
     parser.add_argument("--confirm", action="store_true", help="Explicitly confirm start/resume without an interactive APPLY prompt; does not auto-approve agent tool permissions")
     parser.add_argument("--auto-approve", "--yes", action="store_true", dest="auto_approve", help="Execute 100%% unattended with auto-approval for safe file edits and tasks")

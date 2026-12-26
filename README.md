@@ -97,6 +97,15 @@ Copilot runs after the free cloud routes, or first when you pick it.
 - **Free credits only:** the balance is read with `gh` before use. Copilot is skipped when the credits are used up, the balance cannot be read, or the account allows paid overage.
 - **Review mode:** Copilot works in a temporary copy without shell access, and its edits wait for your review.
 
+### 🏭 9. Specialist Pipeline for Multi-File Edits (`specialist_pipeline.py`)
+In Review Mode, a request that names two or more files, or asks for a multi-file change, is split over several models.
+- **Scout** reads the relevant files into a brief of at most 3,000 tokens, without a model when the files are named.
+- **Architect** returns a checked JSON plan of up to 8 files inside the workspace.
+- **Editor** changes one file per call and stages it for your review at once.
+- **Verifier** checks that every planned file is there and parses, runs the project's tests, and allows one repair per file.
+- **Standard path instead:** Ask, Plan, single-file edits, a chosen agent, runs outside Review Mode, and requests without a valid plan. Local Ollama models never take part in multi-file requests.
+- **Settings:** `specialist_pipeline` in `config.json`. Turn it off with `enabled: false`, `--no-specialist-pipeline`, `ORCHESTRATOR_SPECIALIST_PIPELINE=0`, or "without the specialist pipeline" in the request.
+
 ---
 
 ## 🚀 Quickstart Guide
