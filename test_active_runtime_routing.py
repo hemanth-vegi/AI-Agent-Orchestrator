@@ -156,9 +156,12 @@ def test_copilot_requires_verified_positive_included_allowance():
 
 def test_normal_high_and_preferred_routes_keep_tier_and_provider_position_primary():
     agents = [
+        _cline("cline-cohere-direct", "cohere", "north-mini-code-1-0"),
         _cline("cline-cloudflare-glm47", "cloudflare", "@cf/zai-org/glm-4.7-flash"),
-        _cline("cline-groq-llama3", "groq", "llama-3.3-70b-versatile"),
+        _cline("cline-nvidia-evaluation", "nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+        _cline("cline-groq-llama3", "groq", "openai/gpt-oss-120b"),
         _cline("cline-free-router", "openrouter", "openrouter/free"),
+        _cline("cline-gemini-flash", "gemini", "gemini-3.5-flash-lite"),
         {
             "name": "copilot",
             "type": "acp",
@@ -195,10 +198,14 @@ def test_normal_high_and_preferred_routes_keep_tier_and_provider_position_primar
             ]
             assert route_positions == sorted(route_positions)
             names = [agent["name"] for agent in ordered]
-            assert names.index("cline-free-router") < names.index("cline-groq-llama3")
-            assert names.index("cline-groq-llama3") < names.index("cline-cloudflare-glm47")
-            assert names.index("cline-cloudflare-glm47") < names.index("copilot")
-            assert names[-3:] == [
+            assert names == [
+                "cline-gemini-flash",
+                "copilot",
+                "cline-groq-llama3",
+                "cline-cloudflare-glm47",
+                "cline-nvidia-evaluation",
+                "cline-free-router",
+                "cline-cohere-direct",
                 "cline-ollama-vega",
                 "cline-ollama-coder",
                 "cline-ollama-qwen",

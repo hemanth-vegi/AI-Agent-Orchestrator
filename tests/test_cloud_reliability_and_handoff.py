@@ -89,10 +89,13 @@ def test_sort_agents_for_intent_honors_explicit_preferred_agent_and_max_tier():
         "architecture",
         optimize_tier="max",
     )
-    assert ordered_max[0]["name"] == "cline-nemotron-ultra"
-    assert ordered_max.index(next(a for a in ordered_max if a["name"] == "cline-groq-llama3")) < ordered_max.index(
-        next(a for a in ordered_max if a["name"] == "cline-gemini-flash")
-    )
+    assert [a["name"] for a in ordered_max] == [
+        "cline-gemini-flash",
+        "cline-groq-llama3",
+        "cline-cloudflare-glm47-flash",
+        "cline-nemotron-ultra",
+        "cline-free-router",
+    ]
 
 
 def test_partial_edit_with_429_and_503_trips_circuit_breaker_and_writes_handoff_checkpoint(tmp_path):
@@ -357,17 +360,31 @@ def test_config_copilot_enabled_after_gemini_deprecated_models_removed_and_singl
     assert not {"included_allowance_verified", "remaining_included_requests"} & set(copilot)
     funded = {**copilot, "included_allowance_verified": True, "remaining_included_requests": 5}
     enabled = [funded if a is copilot else a for a in cfg["agents"] if a["enabled"]]
-    for intent in ("code_generation", "debugging", "refactoring", "testing"):
+    for intent in ("code_generation", "debugging", "refactoring", "testing", "architecture"):
         order = [a["name"] for a in orchestrator.sort_agents_for_intent(enabled, intent)]
-        assert order.index("cline-gemini-flash") < order.index("copilot") < order.index("cline-ollama-vega")
+        assert order == [
+            "cline-gemini-flash",
+            "copilot",
+            "cline-groq-llama3",
+            "cline-cloudflare-glm47-flash",
+            "cline-nvidia-evaluation",
+            "cline-free-router",
+            "cline-cohere-direct",
+            "cline-ollama-vega",
+            "cline-ollama-coder",
+            "cline-ollama-qwen",
+        ]
     chosen = orchestrator.sort_agents_for_intent(enabled, "code_generation", preferred_agent="copilot")
     assert chosen[0]["name"] == "copilot"
     disabled = {a["name"] for a in cfg["agents"] if not a["enabled"]}
-    assert {"cline-zai-glm", "cline-cohere-direct"} <= disabled
+    assert "cline-zai-glm" in disabled
     zai = next(a for a in cfg["agents"] if a["name"] == "cline-zai-glm")
     assert zai["enabled"] is False
     cohere = next(a for a in cfg["agents"] if a["name"] == "cline-cohere-direct")
-    assert cohere["enabled"] is False
+    assert cohere["enabled"] is True
+    assert "north-mini-code-1-0" in cohere["args"]
+    assert "command-r-08-2024" not in cohere["args"]
+    assert provider_policy.evaluate_route(cohere).eligible is True
     gemini_agent = next(a for a in cfg["agents"] if a["name"] == "cline-gemini-flash")
     assert "gemini-3.5-flash-lite" in gemini_agent["args"]
 

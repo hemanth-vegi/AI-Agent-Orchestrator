@@ -224,59 +224,59 @@ _NVIDIA_MODELS: Tuple[str, ...] = (
 CASCADE_STAGES: Tuple[Dict[str, Any], ...] = (
     {
         "stage": 1,
-        "provider": "openrouter",
-        "label": "OpenRouter",
-        "env_var": "OPENROUTER_API_KEY",
-        "default_model": "openrouter/free",
-    },
-    {
-        "stage": 2,
-        "provider": "groq",
-        "label": "Groq",
-        "env_var": "GROQ_API_KEY",
-        "default_model": "openai/gpt-oss-120b",
-    },
-    {
-        "stage": 3,
         "provider": "gemini",
         "label": "Google Gemini",
         "env_var": "GEMINI_API_KEY",
         "default_model": "gemini-3.5-flash-lite",
     },
     {
-        "stage": 4,
-        "provider": "nvidia",
-        "label": "Nvidia NIM",
-        "env_var": "NVIDIA_API_KEY",
-        "default_model": _NVIDIA_MODELS[0],
+        "stage": 2,
+        "provider": "github",
+        "label": "GitHub Copilot CLI",
+        "env_var": "GitHub CLI (copilot.exe)",
+        "default_model": "copilot-cli",
     },
     {
-        "stage": 5,
+        "stage": 3,
+        "provider": "groq",
+        "label": "Groq",
+        "env_var": "GROQ_API_KEY",
+        "default_model": "openai/gpt-oss-120b",
+    },
+    {
+        "stage": 4,
         "provider": "cloudflare",
         "label": "Cloudflare Workers AI",
         "env_var": "CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID",
         "default_model": "@cf/zai-org/glm-4.7-flash",
     },
     {
+        "stage": 5,
+        "provider": "nvidia",
+        "label": "Nvidia NIM",
+        "env_var": "NVIDIA_API_KEY",
+        "default_model": _NVIDIA_MODELS[0],
+    },
+    {
         "stage": 6,
-        "provider": "zai",
-        "label": "Z.ai",
-        "env_var": "ZAI_API_KEY",
-        "default_model": "glm-4.5-flash",
+        "provider": "openrouter",
+        "label": "OpenRouter",
+        "env_var": "OPENROUTER_API_KEY",
+        "default_model": "openrouter/free",
     },
     {
         "stage": 7,
         "provider": "cohere",
         "label": "Cohere",
         "env_var": "COHERE_API_KEY",
-        "default_model": "command-r-08-2024",
+        "default_model": "north-mini-code-1-0",
     },
     {
         "stage": 8,
-        "provider": "github",
-        "label": "GitHub Copilot CLI",
-        "env_var": "GitHub CLI (copilot.exe)",
-        "default_model": "copilot-cli",
+        "provider": "zai",
+        "label": "Z.ai",
+        "env_var": "ZAI_API_KEY",
+        "default_model": "glm-4.5-flash",
     },
     {
         "stage": 9,
@@ -1342,8 +1342,8 @@ def call_cohere(model: str, messages: str | List[Dict[str, str]], api_key: str, 
             role = "user"
         cohere_msgs.append({"role": role, "content": str(m.get("content", ""))})
 
-    candidate_models = [model] if model else ["command-r-08-2024"]
-    for alt in ("command-r-08-2024", "command-a-03-2025"):
+    candidate_models = [model] if model else ["north-mini-code-1-0"]
+    for alt in ("north-mini-code-1-0", "command-a-03-2025"):
         if alt not in candidate_models:
             candidate_models.append(alt)
 

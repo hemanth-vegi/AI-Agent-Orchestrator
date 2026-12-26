@@ -70,8 +70,10 @@ def test_stages_match_enabled_agents_and_are_approved():
         if stage["provider"] == "github":
             continue
         assert policy.authorize_model_request(stage["provider"], stage["default_model"]).eligible
-        if stage["stage"] in {1, 2, 3, 4, 5, 9}:
+        if stage["stage"] in {1, 3, 4, 5, 6, 7, 9}:
             assert (stage["provider"], stage["default_model"]) in configured
+        if stage["stage"] == 8:
+            assert (stage["provider"], stage["default_model"]) not in configured
 
 
 def test_nvidia_404_moves_to_an_approved_model_and_is_remembered(monkeypatch):
@@ -677,12 +679,12 @@ def test_task_that_cannot_fit_skips_groq_only(tmp_path):
 
 
 @pytest.mark.parametrize("failures,hours_ago,first", [
-    (4, 1, "cline-free-router"), (5, 1, "cline-gemini-flash"), (46, 5, "cline-gemini-flash"), (46, 7, "cline-free-router"),
+    (4, 1, "cline-gemini-flash"), (5, 1, "cline-free-router"), (46, 5, "cline-free-router"), (46, 7, "cline-gemini-flash"),
 ])
 def test_a_route_that_keeps_failing_is_tried_after_the_others_for_a_while(monkeypatch, failures, hours_ago, first):
     last = (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).isoformat()
     monkeypatch.setattr(orchestrator.orchestrator_runtime, "performance_summary", lambda _d: {"routes": [
-        {"route": "openrouter / openrouter/free", "consecutive_failures": failures, "last_attempt_at": last, "success_rate": 0.1},
+        {"route": "gemini / gemini-3.5-flash-lite", "consecutive_failures": failures, "last_attempt_at": last, "success_rate": 0.1},
     ]})
     agents = [
         {"name": "cline-free-router", "type": "cline_cli", "args": ["--provider", "openrouter", "--model", "openrouter/free"]},

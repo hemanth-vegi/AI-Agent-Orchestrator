@@ -67,6 +67,7 @@ APPROVED_FREE_MODELS: dict[str, frozenset[str]] = {
         "llama-3.1-8b-instant",
     }),
     "cohere": frozenset({
+        "north-mini-code-1-0",
         "command-r-08-2024",
         "command-a-03-2025",
         "command-r",

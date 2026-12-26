@@ -195,14 +195,14 @@ def test_sanitize_env_value_and_cooldown_fast_skip():
 def test_cascade_stage_order_matches_9_tier_spec():
     order = [s["provider"] for s in acp_provider_bridge.CASCADE_STAGES]
     assert order == [
-        "openrouter",
-        "groq",
         "gemini",
-        "nvidia",
-        "cloudflare",
-        "zai",
-        "cohere",
         "github",
+        "groq",
+        "cloudflare",
+        "nvidia",
+        "openrouter",
+        "cohere",
+        "zai",
         "ollama",
     ]
 

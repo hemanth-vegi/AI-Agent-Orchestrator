@@ -5203,39 +5203,44 @@ def put_local_coding_agent_last(
 
 
 # Deterministic provider tier map -- lower number = higher priority.
-# Tier 1: Curated OpenRouter free routes (Stage 1)
-# Tier 2: Approved direct free cloud providers (Stage 2 Groq -> 3 Gemini -> 4 Nvidia -> 5 Cloudflare -> 6 Z.ai -> 7 Cohere)
-# Tier 3: GitHub Copilot CLI (Stage 8)
+# Tier 1: Top cloud & Copilot (Stage 1 Gemini -> Stage 2 GitHub Copilot CLI)
+# Tier 2: Fast direct cloud (Stage 3 Groq -> Stage 4 Cloudflare -> Stage 5 NVIDIA NIM)
+# Tier 3: Router & secondary free cloud (Stage 6 OpenRouter -> Stage 7 Cohere -> Stage 8 Z.ai [disabled])
 # Tier 4: Local Ollama coding agents (Stage 9: vega:latest -> qwen2.5-coder-backup:3b -> qwen2.5:3b)
-# Tier 5: Excluded / disabled (kiro, amazon, ling)
+# Tier 5: Excluded / disabled (kiro, amazon, unknown)
 _PROVIDER_TIER: dict[str, int] = {
-    # Tier 1 -- OpenRouter free routes (by agent name)
-    "cline-nemotron-ultra": 1,
-    "cline-free-router": 1,
-    # Tier 2 -- Direct free cloud providers, ordered within tier by position
+    # Tier 1 -- Top cloud & Copilot
+    "gemini": 1,
+    "github": 1,
+    # Tier 2 -- Fast direct cloud providers
     "groq": 2,
-    "gemini": 2,
-    "nvidia": 2,
     "cloudflare": 2,
-    "zai": 2,
-    "cohere": 2,
-    # Tier 3 -- GitHub Copilot (Stage 8)
-    "github": 3,
-    # Tier 4 -- Local Ollama coding agents (Stage 9)
+    "nvidia": 2,
+    # Tier 3 -- OpenRouter & secondary free cloud
+    "cline-nemotron-ultra": 3,
+    "cline-free-router": 3,
+    "openrouter": 3,
+    "cohere": 3,
+    "zai": 3,
+    # Tier 4 -- Local Ollama coding agents
     "ollama": 4,
     # Tier 5 -- Excluded / disabled
     "kiro": 5,
     "amazon": 5,
 }
 
-# Within Tier 2, enforce Groq -> Gemini -> Nvidia -> Cloudflare -> Z.ai -> Cohere.
+# Within Tier 2, enforce Groq -> Cloudflare -> NVIDIA NIM.
 _TIER2_PROVIDER_ORDER: dict[str, int] = {
     "groq": 0,
-    "gemini": 1,
+    "cloudflare": 1,
     "nvidia": 2,
-    "cloudflare": 3,
+}
+
+# Within Tier 3, enforce OpenRouter -> Cohere -> Z.ai.
+_TIER3_PROVIDER_ORDER: dict[str, int] = {
+    "openrouter": 2,
+    "cohere": 3,
     "zai": 4,
-    "cohere": 5,
 }
 
 # Within Tier 4, enforce vega:latest -> qwen2.5-coder-backup:3b -> qwen2.5:3b.
@@ -5254,22 +5259,28 @@ def _agent_provider_tier(agent: dict[str, Any]) -> tuple[int, int]:
     """
     name = str(agent.get("name", "")).strip().lower()
 
-    # Tier 1: OpenRouter agents identified by name
+    # Tier 3 named OpenRouter routes (stable order ahead of generic OpenRouter / Cohere / Z.ai)
     if name in ("cline-nemotron-ultra", "cline-free-router"):
         pos = 0 if name == "cline-nemotron-ultra" else 1
-        return (1, pos)
+        return (3, pos)
 
     # Resolve provider for all other agents
     provider, _, _ = get_agent_route_identity(agent)
     provider = (provider or "").strip().lower()
 
-    # Tier 2: Direct free cloud providers
+    # Tier 1: Gemini -> GitHub Copilot CLI
+    if provider == "gemini":
+        return (1, 0)
+    if provider == "github" or name == "copilot":
+        return (1, 1)
+
+    # Tier 2: Groq -> Cloudflare -> NVIDIA NIM
     if provider in _TIER2_PROVIDER_ORDER:
         return (2, _TIER2_PROVIDER_ORDER[provider])
 
-    # Tier 3: GitHub Copilot
-    if provider == "github" or name == "copilot":
-        return (3, 0)
+    # Tier 3: OpenRouter -> Cohere -> Z.ai
+    if provider in _TIER3_PROVIDER_ORDER:
+        return (3, _TIER3_PROVIDER_ORDER[provider])
 
     # Tier 4: Local Ollama coding agents
     if provider == "ollama":
@@ -5278,10 +5289,6 @@ def _agent_provider_tier(agent: dict[str, Any]) -> tuple[int, int]:
     # Tier 5: Excluded / disabled
     if provider in {"kiro", "amazon"} or name == "kiro":
         return (5, 0)
-
-    # OpenRouter agents not matched by name above (e.g. openrouter provider)
-    if provider == "openrouter":
-        return (1, 99)
 
     # Unknown provider -- treat as excluded
     return (5, 99)
@@ -5329,19 +5336,19 @@ def sort_agents_for_intent(
         "code_generation": {"feature", "general", "script", "coding"},
     }
     # Intent-specific preferred ordering within permitted tiers only.
-    # These names must all belong to Tier 1 or Tier 2; local/excluded agents
+    # These names all belong to Tier 1, Tier 2, or Tier 3; local/excluded agents
     # are never listed here because tier already handles their placement.
     preferred = {
-        "architecture": ["cline-gemini-flash", "cline-nemotron-ultra", "cline-groq-llama3", "cline-free-router"],
-        "refactoring": ["cline-nemotron-ultra", "cline-gemini-flash", "cline-groq-llama3", "cline-free-router"],
-        "debugging": ["cline-cohere-direct", "cline-groq-llama3", "cline-gemini-flash", "cline-free-router"],
-        "testing": ["cline-groq-llama3", "cline-cohere-direct", "cline-gemini-flash", "cline-free-router"],
-        "code_review": ["cline-cohere-direct", "cline-gemini-flash", "cline-groq-llama3", "cline-free-router"],
-        "security_review": ["cline-gemini-flash", "cline-cohere-direct", "cline-nemotron-ultra", "cline-free-router"],
-        "documentation": ["cline-gemini-flash", "cline-groq-llama3", "cline-free-router"],
-        "performance": ["cline-nemotron-ultra", "cline-gemini-flash", "cline-groq-llama3", "cline-free-router"],
-        "research": ["cline-gemini-flash", "cline-free-router", "cline-nemotron-ultra"],
-        "code_generation": ["cline-groq-llama3", "cline-gemini-flash", "cline-free-router", "cline-nemotron-ultra"],
+        "architecture": ["cline-gemini-flash", "copilot", "cline-groq-llama3", "cline-cloudflare-glm47-flash", "cline-nvidia-evaluation", "cline-free-router", "cline-cohere-direct"],
+        "refactoring": ["cline-gemini-flash", "copilot", "cline-groq-llama3", "cline-cloudflare-glm47-flash", "cline-nvidia-evaluation", "cline-free-router", "cline-cohere-direct"],
+        "debugging": ["cline-gemini-flash", "copilot", "cline-groq-llama3", "cline-cloudflare-glm47-flash", "cline-nvidia-evaluation", "cline-free-router", "cline-cohere-direct"],
+        "testing": ["cline-gemini-flash", "copilot", "cline-groq-llama3", "cline-cloudflare-glm47-flash", "cline-nvidia-evaluation", "cline-free-router", "cline-cohere-direct"],
+        "code_review": ["cline-gemini-flash", "copilot", "cline-groq-llama3", "cline-cloudflare-glm47-flash", "cline-nvidia-evaluation", "cline-free-router", "cline-cohere-direct"],
+        "security_review": ["cline-gemini-flash", "copilot", "cline-groq-llama3", "cline-cloudflare-glm47-flash", "cline-nvidia-evaluation", "cline-free-router", "cline-cohere-direct"],
+        "documentation": ["cline-gemini-flash", "copilot", "cline-groq-llama3", "cline-cloudflare-glm47-flash", "cline-nvidia-evaluation", "cline-free-router", "cline-cohere-direct"],
+        "performance": ["cline-gemini-flash", "copilot", "cline-groq-llama3", "cline-cloudflare-glm47-flash", "cline-nvidia-evaluation", "cline-free-router", "cline-cohere-direct"],
+        "research": ["cline-gemini-flash", "copilot", "cline-groq-llama3", "cline-cloudflare-glm47-flash", "cline-nvidia-evaluation", "cline-free-router", "cline-cohere-direct"],
+        "code_generation": ["cline-gemini-flash", "copilot", "cline-groq-llama3", "cline-cloudflare-glm47-flash", "cline-nvidia-evaluation", "cline-free-router", "cline-cohere-direct"],
     }
     preferred_names = preferred.get(intent, preferred["code_generation"])
     terms = category_terms.get(intent, category_terms["code_generation"])
@@ -5357,9 +5364,9 @@ def sort_agents_for_intent(
         # Explicit preferred_agent takes top priority over (tier, within_tier_pos).
         tier, within_tier_pos = _agent_provider_tier(agent)
         route = " / ".join(get_agent_route_identity(agent)[:2])
-        if tier <= 2 and _is_failing_route(performance.get(route, {})):
-            # Still tried, but after the other cloud routes. One success, or time, restores its place.
-            tier, within_tier_pos = 2, 50 + within_tier_pos
+        if tier <= 3 and _is_failing_route(performance.get(route, {})):
+            # Still tried, but after the other cloud routes and before local Ollama.
+            tier, within_tier_pos = 3, 50 + tier * 10 + within_tier_pos
         name = agent.get("name", "")
         label = str(agent.get("label", ""))
         tags = {str(tag).casefold() for tag in (agent.get("tags") or [])}

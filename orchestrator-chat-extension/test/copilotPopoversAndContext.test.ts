@@ -312,7 +312,7 @@ test("availableModels populates preferred-agent-list dynamically", () => {
     data: {
       type: "availableModels",
       models: [
-        { id: "cline-cohere-direct", label: "Cohere API (Command R 2024)", provider: "cohere", model: "command-r-08-2024" },
+        { id: "cline-cohere-direct", label: "Cohere API (North Mini Code 1.0)", provider: "cohere", model: "north-mini-code-1-0" },
       ],
     },
   });
@@ -330,7 +330,7 @@ test("loadEnabledModelsFromConfig filters disabled models and keeps configured l
       { name: "kiro", enabled: false },
       { name: "copilot", enabled: false },
       { name: "cline-ling-3.0-flash", enabled: false },
-      { name: "cline-cohere-direct", enabled: true, label: "Cohere API (Command R 2024)" },
+      { name: "cline-cohere-direct", enabled: true, label: "Cohere API (North Mini Code 1.0)" },
     ] }));
     models = loadEnabledModelsFromConfig(join(dir, "orchestrator.py"));
   } finally {
@@ -342,7 +342,22 @@ test("loadEnabledModelsFromConfig filters disabled models and keeps configured l
   assert.equal(models.some((m: any) => m.id === "cline-ling-3.0-flash"), false);
   const cohere = models.find((m: any) => m.id === "cline-cohere-direct");
   assert.ok(cohere);
-  assert.equal(cohere.label, "Cohere API (Command R 2024)");
+  assert.equal(cohere.label, "Cohere API (North Mini Code 1.0)");
+
+  // Repo config.json must expose enabled models in the exact Best-Models-First order.
+  const repoModels = loadEnabledModelsFromConfig(join(__dirname, "..", "..", "..", "orchestrator.py"));
+  assert.deepEqual(repoModels.map((m: any) => m.id), [
+    "cline-gemini-flash",
+    "copilot",
+    "cline-groq-llama3",
+    "cline-cloudflare-glm47-flash",
+    "cline-nvidia-evaluation",
+    "cline-free-router",
+    "cline-cohere-direct",
+    "cline-ollama-vega",
+    "cline-ollama-coder",
+    "cline-ollama-qwen",
+  ]);
 });
 
 test("handles activeEditor opt-in pill and submits includeActiveEditor false until toggled on", () => {
