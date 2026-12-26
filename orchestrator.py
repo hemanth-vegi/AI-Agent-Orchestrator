@@ -173,6 +173,16 @@ BRIDGE_PROMPT_SECONDS = 180
 TEST_FIX_SECONDS = 240
 FAILING_TESTS_TEXT = "Not finished: the edits are kept for your review, but the project's tests still fail."
 LOCAL_PROMPT_SECONDS = 300
+# Once a run has edits, at most this many more agents may continue before it stops for review.
+MAX_RELAYS_AFTER_EDITS = 2
+UNFINISHED_EDITS_TEXT = "Not finished: the edits made so far are kept for your review."
+REVIEW_COMMANDS_TEXT = (
+    "The edits are staged for your review. Commands cannot run before you accept them, so any other command the "
+    "task asked for (linters, formatters, installs) has not been run."
+)
+# More than this does not fit in what a small local model is sent, or in what it can edit reliably.
+LOCAL_TASK_CHARS = 12_000
+LOCAL_TASK_FILES = 3
 PROMPT_REPORT_MARGIN_SECONDS = 10
 CANCEL_DRAIN_SECONDS = 3.0
 
@@ -1040,6 +1050,7 @@ STRUCTURED_PROVIDER_FAILURE_CATEGORIES: frozenset[str] = frozenset({
     "transient_server_error",
     "server_error",
     "timeout",
+    "repeated_output",
     "network_error",
     "model_not_found",
     "cooldown_active",
@@ -3862,7 +3873,9 @@ class ReviewCopyProcess(ACPProcess):
             task_prompt += (
                 "\n\nREVIEW MODE: This workspace is a temporary copy and the user reviews your edits before they are "
                 "saved. Use your file edit tool with paths inside it. Shell commands are refused. The project's "
-                "tests run automatically after your edit, so do not try to run them. Refer to files by relative path."
+                "tests run automatically after your edit, so do not try to run them. Refer to files by relative path. If the "
+                "task asks for commands, make the edits they would lead to and list the commands for the user. Finish with "
+                "ORCHESTRATOR_STATUS: COMPLETE when all the edits are made, even though the commands were not run."
             )
             try:
                 result = super().run_task(task_prompt)
@@ -4286,12 +4299,13 @@ def build_handoff_checkpoint(
         prior_entries=prior.get("files_modified_or_staged") if isinstance(prior.get("files_modified_or_staged"), list) else None,
     )
     # Plans from an attempt that changed nothing are not completed steps.
-    if files_modified_or_staged or change_desc:
+    nothing_changed = not change_desc or bool(re.match(r"(?i)no (?:git )?workspace changes", change_desc))
+    if files_modified_or_staged or not nothing_changed:
         for step in _extract_progress_steps(response):
             if step not in completed_steps:
                 completed_steps.append(step)
     completed_steps = completed_steps[-8:]
-    if change_desc and not files_modified_or_staged and "no workspace changes" not in change_desc.lower():
+    if not nothing_changed and not files_modified_or_staged:
         completed_steps.append(f"Workspace change detected: {change_desc}"[:220])
         completed_steps = completed_steps[-8:]
 
@@ -4421,6 +4435,8 @@ def record_terminal_failure(state: dict[str, Any]) -> dict[str, Any] | None:
         if isinstance(a, dict)
         and a.get("outcome") not in {None, "complete", "running"}
     ]
+    # An agent that was never started did not cause the failure.
+    failed = [a for a in failed if not str(a.get("outcome")).startswith("skipped")] or failed
     if not failed:
         state.pop("terminal_failure", None)
         return None
@@ -4556,7 +4572,7 @@ def record_attempt_failure_and_checkpoint(
             if auto_approve or enable_midstream_relay:
                 outcome = "handoff"
                 attempt["outcome"] = "handoff"
-                staged_note = f"; staged={len(staged_files)}" if staged_files else ""
+                staged_note = f"; staged={len(staged_files)}" if staged_files and "staged for review" not in change_desc else ""
                 classification_error = (
                     f"Relaying to next agent after partial modifications ({change_desc}{staged_note})."
                 )
@@ -5876,28 +5892,76 @@ def _format_concise_provider_reason(
     return raw or "Provider error"
 
 
-def exceeds_token_limit(agent: dict[str, Any], state: dict[str, Any], project: Path, staged: dict[str, str]) -> str:
-    """Say why the task cannot fit in this provider's tokens-per-minute limit, or return an empty string."""
+def exceeds_token_limit(
+    agent: dict[str, Any], state: dict[str, Any], project: Path, staged: dict[str, str], prompt: str | None = None
+) -> str:
+    """Say why the task cannot fit in this provider's tokens-per-minute limit, or return an empty string.
+
+    ``prompt`` is the text this agent would be sent. Without it, the size of the usual rules is assumed.
+    """
     provider = get_agent_route_identity(agent)[0].lower()
     limit = provider_policy.TOKENS_PER_MINUTE.get(provider)
     if not limit:
         return ""
     import acp_provider_bridge as bridge
 
-    task = "\n".join(dict.fromkeys([str(state.get("original_task") or ""), str(state.get("active_task") or "")]))
-    checkpoint = state.get("handoff_checkpoint") or {}
-    paths = {str((project / name).resolve(strict=False)) for name in bridge.named_workspace_files(task, project)}
-    paths.update(str(p) for p in checkpoint.get("files_read") or [])
-    chars = PROMPT_OVERHEAD_CHARS + len(task) + sum(len(text) for text in staged.values())
-    for path in paths - set(staged):
-        try:
-            chars += Path(path).stat().st_size
-        except OSError:
-            pass
+    if prompt is None:
+        task = "\n".join(dict.fromkeys([str(state.get("original_task") or ""), str(state.get("active_task") or "")]))
+        chars = PROMPT_OVERHEAD_CHARS + bridge.request_chars(provider, task, project, staged)
+    else:
+        chars = bridge.request_chars(provider, prompt, project, staged)
     need = provider_streaming.estimate_tokens(chars) + bridge.REPLY_RESERVE_TOKENS
     if need <= limit:
         return ""
     return f"The task needs about {need} tokens and {provider.title()} allows {limit} a minute"
+
+
+def too_big_for_local(state: dict[str, Any], project: Path, staged: dict[str, str]) -> str:
+    """Say why a small local model cannot take over this task, or return an empty string."""
+    import acp_provider_bridge as bridge
+
+    task = "\n".join(dict.fromkeys([str(state.get("original_task") or ""), str(state.get("active_task") or "")]))
+    names = bridge.named_workspace_files(task, project)
+    if len(names) > LOCAL_TASK_FILES:
+        return f"The task covers {len(names)} files, which is too much for the small local model"
+    chars = len(task)
+    for path in {(project / name).resolve(strict=False) for name in names}:
+        try:
+            chars += len(staged[str(path)]) if str(path) in staged else path.stat().st_size
+        except OSError:
+            pass
+    if chars > LOCAL_TASK_CHARS:
+        return f"The task and its files are about {chars} characters, which is too much for the small local model"
+    return ""
+
+
+def unfinished_edits_text(state: dict[str, Any], project: Path, files: list[str], why: str = "") -> str:
+    """What a stopped run leaves behind and what to do with it, for the chat."""
+    names = []
+    for raw in dict.fromkeys(files):
+        try:
+            names.append(Path(raw).resolve(strict=False).relative_to(project.resolve(strict=False)).as_posix())
+        except ValueError:
+            names.append(raw)
+    tried = [a for a in state.get("attempts", []) if not str(a.get("outcome", "")).startswith("skipped")]
+    reasons = []
+    for item in tried:
+        status = item.get("status_code")
+        reason = _format_concise_provider_reason(
+            status if isinstance(status, int) and status >= 400 else None, item.get("error_category"),
+            item.get("error_summary"), "handoff",
+        )
+        reasons.append(f"- {item.get('label') or item.get('agent')}: {reason}")
+    return redacted_error("\n".join([
+        UNFINISHED_EDITS_TEXT + (f" {why}." if why else ""),
+        "",
+        "Changed files: " + ", ".join(f"`{n}`" for n in names),
+        "",
+        "Agents tried:",
+        *reasons,
+        "",
+        "Next: review the changes, accept the ones you want, then ask only for what is still missing.",
+    ]))
 
 
 # Rules, workspace listing and handoff notes around the task itself.
@@ -5905,6 +5969,7 @@ PROMPT_OVERHEAD_CHARS = 8000
 # After one of these the same provider is not tried again in this run, even with another model.
 STALLED_CATEGORIES = frozenset({
     "timeout", "token_depleted", "empty_response", "malformed_tool_call", "oversized_edit", "stopped_early",
+    "repeated_output",
 })
 
 
@@ -6391,10 +6456,45 @@ def run(args: argparse.Namespace) -> int:
     )
     failover_step: provider_streaming.Step | None = None
     stalled_providers: set[str] = set()
+    staged_contents: dict[str, str] = {}
+    applied_edits = False
+    relays_after_edits = 0
+    local_skipped = ""
+
+    def prompt_for(for_provider: str) -> str:
+        return compose_prompt(
+            task,
+            state["attempts"],
+            last_snapshot,
+            project,
+            original_task=state.get("original_task"),
+            handoff_note=handoff_note,
+            chat_mode=chat_mode,
+            execution_mode=execution_mode,
+            context_block=context_block,
+            conversation_history=conversation_history,
+            target_file=target_file,
+            is_untitled=is_untitled,
+            resolution_source=resolution_source,
+            handoff_checkpoint=state.get("handoff_checkpoint"),
+            carried_files=build_carried_file_context(state.get("handoff_checkpoint"), staged_contents, for_provider),
+        )
 
     def skip_reason(candidate: dict[str, Any]) -> str:
         """Why trying this agent now would only cost time, or an empty string."""
+        nonlocal local_skipped
         cand_provider = get_agent_route_identity(candidate)[0].lower()
+        cand_spec = provider_policy.PROVIDERS.get(cand_provider)
+        if staged_contents or applied_edits:
+            if cand_spec is not None and cand_spec.local:
+                return "A small local model would put the edits made so far at risk"
+            if relays_after_edits >= MAX_RELAYS_AFTER_EDITS:
+                return f"{MAX_RELAYS_AFTER_EDITS} more agents already worked on these edits"
+        elif cand_spec is not None and cand_spec.local and not read_only and state["attempts"]:
+            why = too_big_for_local(state, project, staged_contents)
+            if why:
+                local_skipped = why
+                return why
         if cand_provider in stalled_providers:
             return f"{cand_provider.title()} already stopped without finishing in this run"
         if cand_provider == "github" and candidate.get("allowance_resets") is not None:
@@ -6402,7 +6502,9 @@ def run(args: argparse.Namespace) -> int:
             live = provider_policy.copilot_allowance(STATE_DIR, max_age=60)
             if not provider_policy.evaluate_route({**candidate, **live}).eligible or not live:
                 return "Copilot's free allowance is used up or could not be confirmed"
-        return exceeds_token_limit(candidate, state, project, staged_contents)
+        if cand_provider not in provider_policy.TOKENS_PER_MINUTE:
+            return ""
+        return exceeds_token_limit(candidate, state, project, staged_contents, prompt_for(cand_provider))
 
     def note_stall(from_provider: str, category: str | None) -> None:
         spec = provider_policy.PROVIDERS.get(from_provider.lower())
@@ -6503,7 +6605,6 @@ def run(args: argparse.Namespace) -> int:
     syntax_repair_attempts = 0
     pending_syntax_self_heal = False
     pending_broken_py_files: set[Path] = set()
-    staged_contents: dict[str, str] = {}
     state.pop("terminal_failure", None)
     while agent_idx < len(agents):
         if edit_tests.failed_at is not None and time.monotonic() - edit_tests.failed_at > TEST_FIX_SECONDS:
@@ -6586,6 +6687,8 @@ def run(args: argparse.Namespace) -> int:
             else:
                 print(f"\nSkipping {name}: {why_skipped}.")
             continue
+        if (staged_contents or applied_edits) and not pending_syntax_self_heal_now:
+            relays_after_edits += 1
         if agent.get("type") == "cline_cli":
             cmd, cmd_err = None, None
         else:
@@ -6652,23 +6755,7 @@ def run(args: argparse.Namespace) -> int:
                     }
                     save_state(state)
                     return 2
-        prompt = compose_prompt(
-            task,
-            state["attempts"],
-            last_snapshot,
-            project,
-            original_task=state.get("original_task"),
-            handoff_note=handoff_note,
-            chat_mode=chat_mode,
-            execution_mode=execution_mode,
-            context_block=context_block,
-            conversation_history=conversation_history,
-            target_file=target_file,
-            is_untitled=is_untitled,
-            resolution_source=resolution_source,
-            handoff_checkpoint=state.get("handoff_checkpoint"),
-            carried_files=build_carried_file_context(state.get("handoff_checkpoint"), staged_contents, provider),
-        )
+        prompt = prompt_for(provider)
         if is_local_model_route(name, provider, agent):
             prompt = apply_context_window_guard(
                 prompt,
@@ -7324,6 +7411,22 @@ def run(args: argparse.Namespace) -> int:
                         f"EMPTY_RESPONSE: {model_id} returned no usable answer and made no file edits"
                     )
                 attempt["error_summary"] = classification_error[:400]
+            applied_edits = applied_edits or has_workspace_changes
+            if staged_files and not has_workspace_changes:
+                change_desc = f"{len(staged_files)} file(s) staged for review"
+            staged_and_done = (
+                outcome == "handoff"
+                and isinstance(client, ReviewCopyProcess)
+                and bool(staged_files)
+                and not is_uncertain
+                and not attempt.get("error_category")
+                and result.get("stop_reason") == "end_turn"
+            )
+            if staged_and_done:
+                # It ended by itself with its edits staged. It asks for another agent because it may not run
+                # commands in review mode, and no other agent may either. The project's tests judge the edits below.
+                attempt["original_outcome"] = outcome
+                outcome, classification_error = "complete", None
             attempt["outcome"] = outcome
             attempt["error"] = classification_error
 
@@ -7489,6 +7592,10 @@ def run(args: argparse.Namespace) -> int:
                 if outcome != "handoff":
                     tell_test_result(test_text)
                     attempt["response"] = f"{attempt['response']}\n\n{test_text}".strip()
+
+            if staged_and_done and outcome == "complete":
+                tell_test_result(REVIEW_COMMANDS_TEXT)
+                attempt["response"] = f"{attempt['response']}\n\n{REVIEW_COMMANDS_TEXT}".strip()
 
             # Record provider diagnostics, pool exhaustion, and CircuitBreakerStore
             # BEFORE overwriting outcome = "handoff" when partial workspace edits exist.
@@ -7719,6 +7826,9 @@ def run(args: argparse.Namespace) -> int:
             has_exc_changes, exc_change_desc, exc_uncertain = detect_workspace_changes(
                 attempt_baseline_workspace, post_exc_workspace
             )
+            applied_edits = applied_edits or has_exc_changes
+            if attempt["staged_files"] and not has_exc_changes:
+                exc_change_desc = f"{len(attempt['staged_files'])} file(s) staged for review"
             if (has_exc_changes or pending_broken_py_files) and syntax_repair_attempts < 1:
                 exc_changed_py = collect_changed_python_files(
                     project,
@@ -7976,6 +8086,21 @@ def run(args: argparse.Namespace) -> int:
                 "No other agent, including Ollama, was launched."
             )
             print(f"\nSaved run history: {run_history_path}")
+        return 2
+    if not read_only and (staged_contents or applied_edits or local_skipped):
+        # Another model that cannot see the files adds nothing here, so say what exists and what to do next.
+        state["finished_at"] = now_iso()
+        if staged_contents or applied_edits:
+            state["status"] = "needs_user"
+            hashes_now = compute_workspace_file_hashes(project)
+            changed_now = [p for p in {**pre_run_hashes, **hashes_now} if pre_run_hashes.get(p) != hashes_now.get(p)]
+            state["final_response"] = unfinished_edits_text(state, project, [*staged_contents, *changed_now])
+        else:
+            state["status"] = "all_agents_failed"
+            record_terminal_failure(state)
+            state["final_response"] = f"No changes were made. {local_skipped}. Try again in a few minutes."
+        tell_test_result(state["final_response"])
+        save_state(state)
         return 2
     if not UI_MODE:
         print("\nNo ACP coding agent completed the task. Trying the local Ollama text-only fallback for a recovery plan.")

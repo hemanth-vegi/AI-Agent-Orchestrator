@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 import builtins
 import atexit
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import email.utils
 import hashlib
 import http.client
@@ -62,6 +62,7 @@ except ImportError:
 
 try:
     from ollama_coding_agent import (
+        is_binary_file,
         validate_safe_path,
         safe_read_file,
         safe_list_directory,
@@ -69,6 +70,9 @@ try:
         safe_replace_file_content,
     )
 except ImportError:
+    def is_binary_file(path: Path) -> bool:  # type: ignore
+        return b"\0" in path.read_bytes()[:8192]
+
     def validate_safe_path(cwd: Path, rel_path: str, explicit_destination: Optional[Path] = None) -> Tuple[bool, str, Optional[Path]]:  # type: ignore
         if not rel_path or not str(rel_path).strip():
             return False, "Target path is empty", None
@@ -152,7 +156,10 @@ _VERIFIED_DISCOVERED_MODELS: set[Tuple[str, str]] = set()
 _DISCOVERY_TTL_SECONDS = 600.0
 _PROVIDER_COOLDOWN_SECONDS = 60.0
 _HTTP_CONNECT_TIMEOUT_SECONDS = 8.0
-_GEMINI_ATTEMPT_TIMEOUT_SECONDS = 30
+# Longest silence accepted from a provider. A probe or a short question should fail over quickly. Before
+# a multi-file edit a model can think for a minute without sending anything, and Gemini does not report it.
+ASK_IDLE_SECONDS = 30
+EDIT_IDLE_SECONDS = 100
 _ZAI_HTTP_TIMEOUT_SECONDS = 30
 _TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
 _IMMEDIATE_FAILOVER_HTTP_CODES = frozenset({401, 402, 403, 404, 429})
@@ -645,7 +652,10 @@ def _http_post_json(
     for attempt in range(max_transient_retries + 1):
         try:
             with (
-                provider_streaming.stream_limits(provider_streaming.MAX_STREAM_SECONDS, extend_while_writing=True),
+                provider_streaming.stream_limits(
+                    max(provider_streaming.MAX_STREAM_SECONDS, read_timeout + provider_streaming.WRITING_GRACE_SECONDS),
+                    extend_while_writing=True,
+                ),
                 _urlopen_with_timeouts(req, connect_timeout=connect_timeout, read_timeout=read_timeout) as resp,
             ):
                 status = int(getattr(resp, "status", 200) or 200)
@@ -721,11 +731,15 @@ def _http_post_json(
             return None, None, ProviderCallResult(
                 error_category="oversized_edit", error_summary=str(oe), provider=provider, model=model
             )
-        except (
-            provider_streaming.StreamCancelledError,
-            provider_streaming.StreamDeadlineError,
-            provider_streaming.RepeatedOutputError,
-        ) as se:
+        except provider_streaming.RepeatedOutputError as re_err:
+            return None, None, ProviderCallResult(
+                text=re_err.answer,
+                error_category="repeated_output",
+                error_summary=f"{provider.title()} request stopped: {re_err}",
+                provider=provider,
+                model=model,
+            )
+        except (provider_streaming.StreamCancelledError, provider_streaming.StreamDeadlineError) as se:
             cancelled = isinstance(se, provider_streaming.StreamCancelledError)
             return None, None, ProviderCallResult(
                 error_category="cancelled" if cancelled else "timeout",
@@ -1222,6 +1236,8 @@ OUTPUT_TOKENS = 8192
 GEMINI_OUTPUT_TOKENS = 16384
 # Files named in the task are sent with it, up to this size, which saves a round of reading.
 PRELOAD_CHARS = 60_000
+# Files a model asks for in one step stop being added after this much text.
+READ_CHARS_PER_STEP = 120_000
 # Kept free for the answer when checking a request against a tokens-per-minute limit.
 REPLY_RESERVE_TOKENS = 1000
 
@@ -1249,10 +1265,13 @@ def call_gemini(model: str, messages: str | List[Dict[str, str]], api_key: str, 
         messages = [{"role": "user", "content": messages}]
 
     clean_model, catalog_verified = resolve_gemini_model(model, clean_key)
-    primary_timeout = min(max(int(timeout), 1), _GEMINI_ATTEMPT_TIMEOUT_SECONDS)
-    wall_deadline = time.monotonic() + min(max(int(timeout), 30), 45)
+    primary_timeout = max(int(timeout), 1)
+    # The first model may use all of its time and still leave some for a second one.
+    wall_deadline = time.monotonic() + min(
+        45 if primary_timeout <= ASK_IDLE_SECONDS else primary_timeout + 60, provider_streaming.seconds_left()
+    )
     first_res = _call_gemini_once(clean_model, messages, clean_key, primary_timeout, catalog_verified)
-    if first_res.error_category == "oversized_edit":
+    if first_res.error_category in {"oversized_edit", "repeated_output"}:
         return first_res
     if first_res.ok or _is_token_depleted(first_res.finish_reason):
         with _COOLDOWN_LOCK:
@@ -2142,7 +2161,7 @@ def call_provider_messages(
     with _COOLDOWN_LOCK:
         if res.ok and res.model and wanted and res.model != using:
             _PINNED_MODELS[(prov, wanted)] = (res.model, time.monotonic() + PINNED_MODEL_SECONDS)
-        elif not res.ok and using != wanted and res.error_category != "oversized_edit":
+        elif not res.ok and using != wanted and res.error_category not in {"oversized_edit", "repeated_output"}:
             _PINNED_MODELS.pop((prov, wanted), None)
     return res
 
@@ -2597,16 +2616,43 @@ def _prompt_task_text(prompt_text: str) -> str:
     return "\n".join(section for section in sections if section)
 
 
+# Installed packages, caches and Git's own data. A task names files in here only to run them.
+_NOT_SOURCE_DIRS = frozenset({
+    ".git", ".venv", "venv", "node_modules", "site-packages", "__pycache__", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".tox",
+})
+
+
 def named_workspace_files(task_text: str, cwd: Path) -> List[str]:
-    """Existing files that the task mentions by path."""
+    """Existing text files that the task mentions by path, without programs, databases and installed packages."""
     found: List[str] = []
-    for m in re.finditer(r'(?:^|[\s"\'`(])([a-zA-Z0-9_.\-/\\]+\.[a-zA-Z0-9_]{1,6})', task_text):
+    for m in re.finditer(
+        r'(?:^|[\s"\'`(])((?:[a-zA-Z0-9_.\-/\\]+\.[a-zA-Z0-9_]{1,6})|(?:[a-zA-Z0-9_.\-/\\]*[/\\])?(?:Dockerfile|Makefile)\b)',
+        task_text,
+    ):
         cand_f = m.group(1).strip().rstrip(".,;:?!")
         cand_p = (cwd / cand_f) if not Path(cand_f).is_absolute() else Path(cand_f)
-        if cand_p.exists() and cand_f.lower() not in {"config.json", "config.yaml", "latest.json"}:
-            if cand_f not in found:
-                found.append(cand_f)
+        if cand_f in found or cand_f.lower() in {"config.json", "config.yaml", "latest.json"}:
+            continue
+        if _NOT_SOURCE_DIRS.intersection(part.lower() for part in Path(cand_f.replace("\\", "/")).parts):
+            continue
+        if cand_p.is_file() and not is_binary_file(cand_p):
+            found.append(cand_f)
     return found
+
+
+def request_chars(provider: str, prompt_text: str, cwd: Path, staged: Dict[str, str]) -> int:
+    """Size of what is really sent for this prompt: the prompt, our instructions and the files the task names."""
+    chars = len(_build_system_instruction(provider, cwd)) + len(prompt_text) + len(EDIT_RULES)
+    for path in {(cwd / name).resolve(strict=False) for name in named_workspace_files(_prompt_task_text(prompt_text), cwd)}:
+        text = staged.get(str(path))
+        if text is None:
+            ok, text = safe_read_file(path)
+            if not ok:
+                continue
+        if text not in prompt_text:
+            chars += len(text)
+    return chars
 
 
 def _is_write_intent(prompt_text: str, task_text: str) -> bool:
@@ -3363,12 +3409,13 @@ class ACPBridgeServer:
         emitted_note_count = 0
         wrote_file_in_prompt = False
         self.last_call_meta = {}
-        call_timeout = 120 if self.provider == "ollama" else 30
+        call_timeout = 120 if self.provider == "ollama" else EDIT_IDLE_SECONDS if write_intent else ASK_IDLE_SECONDS
         cancelled = self.inbox.cancelled if self.inbox else None
         budget = provider_streaming.prompt_budget_seconds(600.0)
         prompt_deadline = time.monotonic() + budget
         tool_retries_left = 2
         edit_retries_left = 2
+        loops_left = 1
         # Gemini copies a whole function even after being stopped and told not to. It writes one in about 15
         # seconds and well inside its output limit, so stopping it would only add a second request.
         small_edits = write_intent and self.provider != "gemini"
@@ -3412,6 +3459,8 @@ class ACPBridgeServer:
                 call_error = None
                 if call_res.error_category == "oversized_edit":
                     think.finish("done", "Asked for smaller edits")
+                elif call_res.error_category == "repeated_output" and loops_left and call_res.text.strip():
+                    think.finish("warning", "Stopped a loop and kept the answer before it")
                 elif call_res.error_category is not None:
                     think.finish("error", (call_res.error_summary or call_res.error_category)[:200])
                 elif _is_token_depleted(call_res.finish_reason):
@@ -3499,6 +3548,12 @@ class ACPBridgeServer:
                     ),
                 })
                 continue
+
+            if call_res.error_category == "repeated_output" and loops_left and call_res.text.strip():
+                # What came before the loop is a normal answer, often with complete edits. A second loop ends the turn.
+                loops_left -= 1
+                call_res = replace(call_res, error_category=None, error_summary=None)
+                self.last_call_meta.update(error_category=None, error_summary=None)
 
             if call_res.error_category is not None:
                 status_val = call_res.status_code or 0
@@ -3670,6 +3725,10 @@ class ACPBridgeServer:
                     learned_more = True
                     tool_outputs.append(f"[TOOL: read_file '{name}'] ERROR: {val_err}")
                 elif full_f not in read_now:
+                    if sum(map(len, tool_outputs)) > READ_CHARS_PER_STEP:
+                        learned_more = True
+                        tool_outputs.append(f"[TOOL: read_file '{name}'] not shown: too many files at once. Ask again if needed.")
+                        return
                     read_now.add(full_f)
                     seen_files.add(full_f)
                     learned_more = learned_more or full_f not in edited_now
@@ -3845,6 +3904,13 @@ class ACPBridgeServer:
         checks = ["Not finished: " + problem for problem in unresolved.values()]
         if syntax_checked and not unresolved:
             checks.append("Python syntax check passed: " + ", ".join(syntax_checked) + ".")
+        if wrote_file_in_prompt:
+            # Models sometimes list a file as changed when they sent no edit for it.
+            edited = {Path(p).resolve(strict=False) for p in [*self.written_files, *self.staged]}
+            edited |= {(self.cwd / p).resolve(strict=False) for p in self.written_files}
+            untouched = [f for f in expected_files if (self.cwd / f).resolve(strict=False) not in edited]
+            if untouched:
+                checks.append("Named in the task but not changed: " + ", ".join(untouched) + ".")
         if checks:
             self.send_update("\n\n" + "\n".join(checks))
             final_output += "\n\n" + "\n".join(checks)

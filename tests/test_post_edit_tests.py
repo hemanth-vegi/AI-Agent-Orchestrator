@@ -297,24 +297,25 @@ for line in sys.stdin:
 '''
 
 
-def run_orchestrator(project: Path, *scripts, permissions="safe_auto", answers=""):
+def run_orchestrator(project: Path, *scripts, permissions="safe_auto", answers="", agent_source=None, routes=(), extra=()):
     app = project.parent / "app"
     app.mkdir()
     for name in ("orchestrator", "target_resolver", "safety_guard", "provider_policy", "workspace_guard",
                  "orchestrator_runtime", "provider_streaming", "project_tests"):
         shutil.copy2(ROOT / f"{name}.py", app)
-    (app / "agent.py").write_text(AGENT, encoding="utf-8")
+    (app / "agent.py").write_text(agent_source or AGENT, encoding="utf-8")
     agents = []
     for number, texts in enumerate(scripts, 1):
         (app / f"script{number}.json").write_text(json.dumps(texts))
+        provider, model = routes[number - 1] if routes else ("openrouter", "openrouter/free")
         agents.append({
             "name": f"mock-{number}", "label": f"Mock {number}", "type": "acp", "enabled": True, "zero_cost_only": True,
-            "provider": "openrouter", "model": "openrouter/free", "command": sys.executable, "timeout_seconds": 20,
+            "provider": provider, "model": model, "command": sys.executable, "timeout_seconds": 20,
             "args": [str(app / "agent.py"), str(project / "calc.py"), str(app / f"script{number}.json"),
                      str(app / f"prompts{number}.jsonl")],
         })
     (app / "config.json").write_text(json.dumps({
-        "project_path": str(project), "agents": agents,
+        "project_path": str(project), "agents": [*agents, *extra],
         "ollama": {"model": "unused", "api_url": "http://127.0.0.1:1/api/chat", "timeout_seconds": 1},
         "safety": {"paid_fallback": False, "auto_approve_tools": False, "persist_tool_approvals": False,
                    "continue_after_user_denial": False, "project_mutation_requires_confirmation": True},

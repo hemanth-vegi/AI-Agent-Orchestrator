@@ -293,6 +293,15 @@ def safe_replace_file_content(path: Path, target: str, replacement: str) -> Tupl
         return False, f"Replacement error for '{path}': {exc}", {}
 
 
+def is_binary_file(path: Path) -> bool:
+    """Programs, databases and archives have NUL bytes near the start; source files do not."""
+    try:
+        with path.open("rb") as handle:
+            return b"\0" in handle.read(8192)
+    except OSError:
+        return False
+
+
 def safe_read_file(path: Path, max_bytes: int = 1_000_000) -> Tuple[bool, str]:
     """Reads a text file within size limits."""
     try:
@@ -300,6 +309,8 @@ def safe_read_file(path: Path, max_bytes: int = 1_000_000) -> Tuple[bool, str]:
             return False, f"File does not exist: {path}"
         if path.stat().st_size > max_bytes:
             return False, f"File size ({path.stat().st_size} bytes) exceeds safety limit of {max_bytes} bytes"
+        if is_binary_file(path):
+            return False, f"Not a text file: {path}"
         content = path.read_text(encoding="utf-8", errors="replace")
         return True, content
     except Exception as exc:

@@ -60,7 +60,14 @@ class OversizedEditError(TimeoutError):
 
 
 class RepeatedOutputError(TimeoutError):
-    """The model is writing the same text over and over, so waiting longer gives nothing."""
+    """The model is writing the same text over and over, so waiting longer gives nothing.
+
+    ``answer`` is what it wrote before the loop, with the repeated part kept once.
+    """
+
+    def __init__(self, message: str, answer: str = ""):
+        super().__init__(message)
+        self.answer = answer
 
 
 class StreamCancelledError(TimeoutError):
@@ -108,11 +115,54 @@ def small_edits_only(active: bool = True) -> Iterator[None]:
         _limits.small_edits = old
 
 
+# Real files repeat themselves too: table rows, fixtures, matrix entries. A model that is stuck never
+# stops, so the check waits for more repeated text, and for much more inside a code block or an edit.
+LOOP_CHARS = 1500
+LOOP_CHARS_IN_CODE = 6000
+# No useful answer asks for the same file, or has the same long line outside of code, this often.
+LOOP_SAME_LINE = 8
+_CODE_SPAN_RE = re.compile(r"```[\s\S]*?(?:```|$)|<<<<<<< SEARCH[\s\S]*?(?:>>>>>>> REPLACE|$)")
+_LOOP_LINE_RE = re.compile(r"(?m)^[ \t]*(?:@@(?:READ|LIST):[^\r\n]*|[^\r\n]{60,})$")
+
+
+def _in_code(text: str) -> bool:
+    return text.count("```") % 2 == 1 or text.rfind("<<<<<<< SEARCH") > text.rfind(">>>>>>> REPLACE")
+
+
+def loop_start(text: str) -> Optional[int]:
+    """Where a useful answer ends if ``text`` is stuck in a loop, or None when it is not."""
+    tail = text[-200:]
+    period = len(text) - 200 - text.rfind(tail, 0, -1)
+    if len(tail) == 200 and len(set(tail)) > 8 and period <= len(text) // 4:
+        span = max(4 * period, LOOP_CHARS_IN_CODE if _in_code(text) else LOOP_CHARS)
+        if span <= len(text) and text[-span + period:] == text[-span:-period]:
+            start = len(text) - span
+            while start and text[start - 1] == text[start - 1 + period]:
+                start -= 1
+            return start + period
+    # The same request or command again and again, with a slightly different sentence around it each time.
+    plain = _CODE_SPAN_RE.sub(lambda m: " " * len(m.group(0)), text)
+    seen: Dict[str, List[int]] = {}
+    for match in _LOOP_LINE_RE.finditer(plain):
+        line = match.group(0).strip()
+        starts = seen.setdefault(line, [])
+        starts.append(match.start())
+        if len(starts) >= LOOP_SAME_LINE and len(set(line)) > 8:
+            return starts[1]
+    return None
+
+
 def note_answer_text() -> None:
     """Answer text arrived, so the current call may go on a little longer."""
     soft = getattr(_limits, "soft", None)
     if soft is not None:
         _limits.soft = max(soft, _clock() + WRITING_GRACE_SECONDS)
+
+
+def seconds_left() -> float:
+    """Time until the outer limit of this turn, or infinity when there is none."""
+    deadline = getattr(_limits, "deadline", None)
+    return float("inf") if deadline is None else deadline - _clock()
 
 
 def check_stream_limits() -> None:
@@ -448,13 +498,10 @@ class CallTelemetry:
             self._answer += text
             if len(self._answer) - self._loop_checked >= 1000:
                 self._loop_checked = len(self._answer)
-                # Only text that repeats without any difference counts. Similar edits to similar code are normal.
-                tail = self._answer[-200:]
-                period = len(self._answer) - 200 - self._answer.rfind(tail, 0, -1)
-                if len(set(tail)) > 8 and period <= len(self._answer) // 4 and (
-                    self._answer[-4 * period:] == self._answer[-period:] * 4
-                ):
-                    raise RepeatedOutputError("it kept repeating the same text")
+                end = loop_start(self._answer)
+                if end is not None:
+                    kept = self._answer[:end]
+                    raise RepeatedOutputError("it kept repeating the same text", kept[:kept.rfind("\n") + 1])
             if getattr(_limits, "small_edits", False):
                 start = self._answer.rfind("<<<<<<< SEARCH")
                 block = self._answer[start:] if start >= 0 else ""
