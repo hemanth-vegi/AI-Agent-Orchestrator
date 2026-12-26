@@ -1,4 +1,4 @@
-"""Multi-file edits as an assembly line: Scout -> Architect -> Editor (one file per call) -> Verifier.
+"""Edits as an assembly line: Scout -> Architect -> Editor (one file per call) -> Verifier.
 
 Each phase goes to the free route that suits it, and each model sees only what its phase needs. Nothing here
 writes to the workspace: finished files are handed to ``Hooks.stage`` and wait for the user's review.
@@ -121,6 +121,13 @@ def requested_files(task: str, project: Path) -> List[str]:
     return [n for n in names if "/" in n or not any(other.lower().endswith("/" + n.lower()) for other in names)]
 
 
+# Files that the request protects, or gives only as an example. They need no mention when they stay unchanged.
+_HANDS_OFF_RE = re.compile(
+    r"(?i)\b(?:do not|don't|never|without)\s+(?:edit|chang|modify|touch|alter)\w*[^\n]*?(?=[.;](?:\s|$)|\n|$)"
+    r"|\((?:e\.g\.|for example|such as)[^)\n]*\)"
+)
+
+
 def is_multi_file_edit(task: str, project: Path) -> bool:
     """True for a request to change two or more files. Everything else stays on the standard path."""
     if not _WRITE_RE.search(task) or _QUESTION_RE.match(task) or _NO_WRITE_RE.search(task):
@@ -203,7 +210,7 @@ class PlanItem:
 
 @dataclass
 class Outcome:
-    """status: complete, incomplete, no_plan (use the standard cascade) or single_file (likewise)."""
+    """status: complete, incomplete or no_plan (use the standard cascade)."""
 
     status: str
     text: str = ""
@@ -437,6 +444,29 @@ def syntax_problem(name: str, new: str, old: str = "") -> str:
     return ""
 
 
+def is_test_file(name: str) -> bool:
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return bool(re.match(r"test_.*\.py$|.*_test\.py$|.*\.(?:test|spec)\.[cm]?[jt]sx?$", base))
+
+
+def failure_origins(output: str) -> List[Tuple[str, str]]:
+    """For each failure in pytest or unittest output: the last project file in its traceback, and the error type.
+
+    Files outside the project have absolute paths there, because the test run makes its own paths relative.
+    """
+    parts = re.split(r"(?m)^(?:_{3,} .+ _{3,}|(?:FAIL|ERROR): .+)$", output)[1:] or [output]
+    found = []
+    for part in parts:
+        part = re.split(r"(?m)^=+ (?:short test summary|warnings summary)", part)[0]
+        frames = re.findall(r'(?m)^(?:\s*File ")?((?![A-Za-z]:[\\/]|/|<)[^\s:"]+\.\w+)(?::\d+:|", line \d+)', part)
+        errors = re.findall(r"(?m)^(?:E\s+)?((?:\w+\.)*\w*(?:Error|Exception|Exit|Interrupt))\b", part)
+        if frames:
+            name = frames[-1].replace("\\", "/")
+            # A plain `assert` in pytest shows only its own text.
+            found.append((name[2:] if name.startswith("./") else name, errors[-1] if errors else "AssertionError"))
+    return found
+
+
 def staged_summary(items: Iterable[PlanItem]) -> str:
     """One or two lines about the files that are already done, so that later ones match them."""
     parts = []
@@ -480,11 +510,13 @@ the new lines
 - SEARCH holds only the lines that change plus one or two lines around them, at most 25 lines, and must match one place.
 - To insert, SEARCH for the line it goes after and repeat that line in REPLACE.
 - Use several blocks for several places. Do not use unified diffs."""
-DIAGNOSIS_RULES = (
-    "Tests fail after an edit. Name the one edited file that has to change and the smallest fix. Answer with only this "
-    'JSON object: {"file": "one of the edited files", "fix": "exact change in one to three sentences"}. '
-    'Never suggest weakening a test. If no edited file is at fault, use an empty string for "file".'
-)
+DIAGNOSIS_RULES = """Tests fail after an edit. Name the one edited file that has to change and the smallest fix. Answer with only this JSON object:
+{"file": "one of the edited files", "fix": "exact change in one to three sentences"}
+- The REQUEST decides who is right, not the test. A test file can be the wrong one: it may expect a file name, path, pattern, key or value that neither the request nor the code uses. Then name the test file, and give the right values.
+- Name the code only when it does not do what the request says. Never change correct code to satisfy a wrong test.
+- Never suggest removing, skipping or weakening a test.
+- If no edited file is at fault, use an empty string for "file"."""
+KEEP_TESTS = "Keep every test and what it checks. Correct only the setup and expected values that do not match the code."
 
 
 # ---------------------------------------------------------------- the run
@@ -713,7 +745,7 @@ class Pipeline:
                 self.items, self.dropped = plan[:limit], [i.file for i in plan[limit:]]
                 self.info["architect"] = provider_policy.route_label(*self.hooks.identity(agent))
                 self._save_plan()
-                step.label = f"Architect: {len(self.items)} files planned"
+                step.label = f"Architect: {len(self.items)} file{'s' if len(self.items) != 1 else ''} planned"
                 step.finish("done", f"{', '.join(i.file for i in self.items)} ({self._who(agent)})")
                 return ""
         step.finish("error", self.hooks.redact(why)[:200])
@@ -739,14 +771,36 @@ class Pipeline:
     def _original(self, item: PlanItem) -> Optional[str]:
         return read_text(self.project / item.file) if (self.project / item.file).is_file() else None
 
-    def edit(self, item: PlanItem, routes: Sequence[Dict[str, Any]], phase: str, title: str, problem: str = "") -> bool:
+    def _reference(self, item: Optional[PlanItem], room: int = 9000) -> str:
+        """Code that ``item`` has to match: other files of this run, named in the request, or imported by its tests."""
+        staged = {i.file: i.content for i in self.items if i.content is not None}
+        texts = [staged.get(item.file) or self._original(item) or ""] if item else list(staged.values())
+        modules = {
+            word for text in texts
+            for line in re.findall(r"(?m)^\s*(?:from|import)\s+(.+)$", text) for word in re.findall(r"\w+", line)
+        }
+        every = workspace_files(self.project)
+        named = [n for n in every if re.search(rf"(?<![\w-]){re.escape(n.rsplit('/', 1)[-1])}(?![\w-])", self.task)]
+        imported = [n for n in every if n.endswith(".py") and n.rsplit("/", 1)[-1][:-3] in modules]
+        names = [n for n in dict.fromkeys([*staged, *named, *imported]) if item is None or n.lower() != item.file.lower()]
+        parts: List[str] = []
+        for index, name in enumerate(names):
+            text = staged.get(name) or read_text(self.project / name)
+            share = room // (len(names) - index) - len(name) - 12
+            if text and share > 80:
+                parts.append(f"--- {name} ---\n{outline(name, text, share)}")
+                room -= len(parts[-1]) + 2
+        return "\n\n".join(parts)
+
+    def edit(self, item: PlanItem, routes: Sequence[Dict[str, Any]], phase: str, title: str, problem: str = "",
+             reference: str = "") -> bool:
         """Get one usable answer for one file. True when it is staged; a broken one is kept as a draft."""
         original = self._original(item)
         if original is None and (self.project / item.file).is_file():
             item.problem = "it is not a UTF-8 text file"
             return False
         base = item.content if item.content is not None else item.draft if item.draft is not None else original
-        messages = self._edit_messages(item, base, problem)
+        messages = self._edit_messages(item, base, problem, reference)
         for agent in routes:
             name, provider = str(agent.get("name")), self.hooks.identity(agent)[0]
             if provider != "github" and len(base or "") > self.settings["max_file_chars"]:
@@ -800,26 +854,31 @@ class Pipeline:
             raise ValueError("Copilot made no change to this file")
         return content
 
-    def _edit_messages(self, item: PlanItem, base: Optional[str], problem: str) -> List[Dict[str, str]]:
+    def _edit_messages(self, item: PlanItem, base: Optional[str], problem: str, reference: str) -> List[Dict[str, str]]:
         parts = [f"FILE: {item.file}", f"GOAL:\n{item.goal}"]
         done = staged_summary(i for i in self.items if i is not item)
         if done:
             parts.append(f"ALREADY DONE IN THIS RUN: {done}")
         if problem:
             parts.append(f"PROBLEM TO FIX NOW:\n{problem}")
+        if reference:
+            parts.append(f"REFERENCE, other files that this one must match. Do not edit them:\n{reference}")
         if base:
-            parts.append("CURRENT CONTENT:\n" + base.replace("\r\n", "\n"))
+            parts.append(f"CURRENT CONTENT OF {item.file}:\n" + base.replace("\r\n", "\n"))
         return [
             {"role": "system", "content": EDIT_FILE_RULES if base else CREATE_RULES},
             {"role": "user", "content": "\n\n".join(parts)},
         ]
 
     def edit_all(self) -> None:
+        # With one file there are no earlier ones to stay consistent with, so it gets the code around it instead.
+        reference = self._reference(self.items[0], 6000) if len(self.items) == 1 else ""
         for number, item in enumerate(self.items, 1):
             if self.stopped or self._seconds_left() < 5:
                 item.problem = "you stopped the run" if self.stopped else "the time limit for this run was reached"
                 continue
-            self.edit(item, self.routes("editor"), "editor", f"Editor [{number}/{len(self.items)}]")
+            self.edit(item, self.routes("editor"), "editor", f"Editor [{number}/{len(self.items)}]",
+                      reference=reference)
 
     # ---- phase 4
 
@@ -830,11 +889,11 @@ class Pipeline:
             routes.sort(key=lambda a: (self.hooks.identity(a)[0] != "github", str(a.get("name")) in item.failed))
         return routes
 
-    def _repair(self, item: PlanItem, problem: str) -> bool:
+    def _repair(self, item: PlanItem, problem: str, reference: str = "") -> bool:
         if item.repaired or self._seconds_left() < 5:
             return False
         item.repaired = True
-        return self.edit(item, self._repair_routes(item), "repair", "Repair:", problem)
+        return self.edit(item, self._repair_routes(item), "repair", "Repair:", problem, reference)
 
     def verify(self) -> None:
         step = self._step("Verifier: checking the files")
@@ -850,10 +909,13 @@ class Pipeline:
             self._repair(item, f"{what}: {item.problem}")
 
         self._run_tests()
-        if self.test_result is not None and self.test_result.status == "failed":
+        for _ in range(2):  # the code and its test may both need their one repair
+            if self.test_result is None or self.test_result.status != "failed":
+                break
             item, fix = self._diagnose(self.test_result)
-            if item is not None and self._repair(item, fix):
-                self._run_tests()
+            if item is None or not self._repair(item, fix, self._reference(item)):
+                break
+            self._run_tests()
         self._save_plan()
 
     def _run_tests(self) -> None:
@@ -871,14 +933,29 @@ class Pipeline:
     def _diagnose(self, result: project_tests.TestResult) -> Tuple[Optional[PlanItem], str]:
         """The one staged file to repair for these failures, and what to tell its editor."""
         done = {i.file.lower(): i for i in self.items if i.content is not None and not i.repaired}
-        output = self.hooks.redact(result.output)
-        note = f"The project's tests fail with this change: {result.summary}\n{output[-1500:]}"
         if not done:
             return None, ""
+        output = self.hooks.redact(result.output)
+        origins = failure_origins(result.full_output or result.output)
+
+        def note(item: PlanItem, fix: str = "") -> str:
+            text = f"The project's tests fail with this change: {result.summary}\n{output[-1500:]}"
+            text += f"\n\nSUGGESTED FIX: {fix[:1000]}" if fix else ""
+            return f"{text}\n\n{KEEP_TESTS}" if is_test_file(item.file) else text
+
+        # An error other than a failed assertion, raised by a test's own line, is most likely the test's mistake.
+        own_errors = {
+            name.lower() for name, error in origins
+            if is_test_file(name) and name.lower() in done and "Assert" not in error
+        }
+        suspect = done[own_errors.pop()] if len(own_errors) == 1 else None
+        where = "\n".join(dict.fromkeys(f"- {error} raised in {name}" for name, error in origins)) or "- unknown"
         messages = [
             {"role": "system", "content": DIAGNOSIS_RULES},
-            {"role": "user", "content": "EDITED FILES:\n" + "\n".join(
-                f"- {i.file}: {i.goal[:300]}" for i in done.values()) + f"\n\nTEST OUTPUT:\n{output}"},
+            {"role": "user", "content": (
+                f"REQUEST:\n{self.task[:4000]}\n\nEDITED FILES:\n" + "\n".join(f"- {i.file}" for i in done.values())
+                + f"\n\nFILE CONTENTS:\n{self._reference(None)}\n\nWHERE THE FAILURES HAPPEN:\n{where}"
+                + f"\n\nTEST OUTPUT:\n{output[-4000:]}")},
         ]
         for agent in self.routes("diagnosis"):
             reply = self._call(agent, "diagnosis", messages, self.settings["architect_seconds"])
@@ -891,16 +968,18 @@ class Pipeline:
             except (ValueError, KeyError, TypeError, AttributeError):
                 self._fail_last("The diagnosis was not valid JSON")
                 continue
-            if not name:
-                return None, ""
             if name in done:
-                return done[name], f"{note}\n\nSUGGESTED FIX: {fix[:1000]}"
+                return done[name], note(done[name], fix)
+            if not name:
+                break
             self._fail_last("The diagnosis named a file that was not edited")
-        # Without a diagnosis, repair only when the output leaves no doubt about the file.
-        text = result.full_output or result.output
-        blamed = [i for i in done.values() if i.file in text.replace("\\", "/")]
-        blamed = blamed or ([*done.values()] if len(done) == 1 else [])
-        return (blamed[0], note) if len(blamed) == 1 else (None, "")
+        else:
+            # Without a diagnosis, repair only when the output leaves no doubt about the file.
+            text = (result.full_output or result.output).replace("\\", "/")
+            blamed = [i for i in done.values() if i.file in text] or list(done.values())
+            if suspect is None and len(blamed) == 1:
+                suspect = blamed[0]
+        return (suspect, note(suspect)) if suspect is not None else (None, "")
 
     # ---- all phases
 
@@ -917,8 +996,6 @@ class Pipeline:
             return Outcome("incomplete", "Stopped because you did not approve an action. Nothing was changed.")
         if why or not self.items:
             return Outcome("no_plan", reason=why or "the plan is empty")
-        if len(self.items) < 2:
-            return Outcome("single_file", reason="the plan has fewer than two files")
         self.edit_all()
         self.verify()
         done = [i for i in self.items if i.content is not None]
@@ -927,7 +1004,8 @@ class Pipeline:
         return Outcome("complete" if complete else "incomplete", self.hooks.redact(self._summary(done)))
 
     def _summary(self, done: List[PlanItem]) -> str:
-        lines = [f"Staged {len(done)} of {len(self.items) + len(self.dropped)} files for your review.", ""]
+        total = len(self.items) + len(self.dropped)
+        lines = [f"Staged {len(done)} of {total} file{'s' if total != 1 else ''} for your review.", ""]
         lines += [
             f"- `{i.file}`: {'created' if i.action == 'create' else 'edited'} by {i.editor}"
             + (", then repaired once" if i.repaired and not i.problem else "") for i in done
@@ -939,7 +1017,8 @@ class Pipeline:
                       for i in open_items]
             lines += [f"- `{name}`: over the limit of {len(self.items)} files in one run" for name in self.dropped]
         planned = {i.file.lower() for i in self.items} | {name.lower() for name in self.dropped}
-        unplanned = [n for n in requested_files(self.task, self.project)
+        asked = _HANDS_OFF_RE.sub(" ", self.task)
+        unplanned = [n for n in requested_files(asked, self.project)
                      if not any(p == n.lower() or p.endswith("/" + n.lower()) for p in planned)]
         if unplanned:
             lines += ["", "Also named in the request, but left unchanged: " + ", ".join(f"`{n}`" for n in unplanned) + "."]

@@ -103,7 +103,8 @@ In Review Mode, a request that names two or more files, or asks for a multi-file
 - **Architect** returns a checked JSON plan of up to 8 files inside the workspace.
 - **Editor** changes one file per call and stages it for your review at once.
 - **Verifier** checks that every planned file is there and parses, runs the project's tests, and allows one repair per file.
-- **Standard path instead:** Ask, Plan, single-file edits, a chosen agent, runs outside Review Mode, and requests without a valid plan. Local Ollama models never take part in multi-file requests.
+- **One-file plans** take the same steps. When a test file causes a failure, the Verifier may correct that test file, once, without removing checks.
+- **Standard path instead:** Ask, Plan, requests that name only one file, a chosen agent, runs outside Review Mode, and requests without a valid plan. There, an agent that only describes an edit counts as failed (`NO_EDITS_PRODUCED`), and the next agent takes over. Local Ollama models never take part in multi-file requests.
 - **Settings:** `specialist_pipeline` in `config.json`. Turn it off with `enabled: false`, `--no-specialist-pipeline`, `ORCHESTRATOR_SPECIALIST_PIPELINE=0`, or "without the specialist pipeline" in the request.
 
 ---

@@ -33,6 +33,7 @@ def main() -> int:
     mode, capture_path = sys.argv[1:3]
     pending_prompt_id = None
     session_id = "offline-extension-session"
+    workspace = Path.cwd()
     for line in sys.stdin:
         try:
             message = json.loads(line)
@@ -52,6 +53,7 @@ def main() -> int:
                 },
             })
         elif method == "session/new":
+            workspace = Path((message.get("params") or {}).get("cwd") or workspace)
             send({
                 "jsonrpc": "2.0",
                 "id": request_id,
@@ -73,7 +75,9 @@ def main() -> int:
                     "OFFLINE_HANDOFF_PROGRESS\nORCHESTRATOR_STATUS: HANDOFF",
                     request_id,
                 )
-            elif mode == "complete":
+            elif mode in {"complete", "edit"}:
+                if mode == "edit":
+                    (workspace / "offline_edit.txt").write_text("edited\n", encoding="utf-8")
                 send_text(
                     session_id,
                     "OFFLINE_AGENT_COMPLETE\nORCHESTRATOR_STATUS: COMPLETE",

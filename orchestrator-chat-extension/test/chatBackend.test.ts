@@ -333,7 +333,7 @@ test("denying a tool permission stops the run before the next agent starts", asy
 test("handoff preserves the original task and prior-agent context", async () => {
   const sandbox = createSandbox([
     { name: "cline-test-openrouter-handoff", mode: "handoff" },
-    { name: "cline-test-openrouter-complete", mode: "complete" },
+    { name: "cline-test-openrouter-complete", mode: "edit" },
   ]);
   try {
     const task = "Add a local test and preserve prior work.";

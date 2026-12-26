@@ -39,6 +39,10 @@ _SKIP_DIRS = {
     ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
     ".nox", ".idea", ".vscode",
 }
+# Written by running code, tests or linters. They are never an edit to the project.
+RUNTIME_CACHE_DIRS = frozenset({
+    "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".hypothesis", ".pytype", ".ipynb_checkpoints",
+})
 _SECRET_NAME_RE = re.compile(r"(?i)KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH")
 _FAILED_RE = re.compile(r"(?m)^(?:FAILED|ERROR) (.+?)(?: - (.*))?$")
 _VARYING_RE = re.compile(r"0x[0-9a-fA-F]+|pytest-\d+|\d+\.\d+s\b")
@@ -78,6 +82,12 @@ class TestResult:
     failed_before: bool = False  # the same tests failed the same way without the edit
 
 
+def is_runtime_cache(path: object) -> bool:
+    """True for bytecode and tool caches, or anything inside such a folder."""
+    name = str(path).replace("\\", "/").strip().strip('"').rstrip("/").lower()
+    return name.endswith((".pyc", ".pyo")) or not RUNTIME_CACHE_DIRS.isdisjoint(name.split("/"))
+
+
 def _is_link(path: str) -> bool:
     try:
         info = os.lstat(path)
@@ -97,7 +107,7 @@ def _files(project: Path) -> Iterator[Path]:
     for root, dirs, names in os.walk(project):
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not _is_link(os.path.join(root, d))]
         for name in names:
-            if not _is_private_env(name) and not name.endswith(".pyc"):
+            if not _is_private_env(name) and not is_runtime_cache(name):
                 yield Path(root) / name
 
 

@@ -843,6 +843,24 @@ def detect_workspace_changes(
         return False, "No filesystem changes detected", False
 
 
+def without_runtime_caches(workspace: dict[str, Any]) -> dict[str, Any]:
+    """The same workspace state without bytecode and tool caches, to judge what an editing run changed.
+
+    Ask and Plan runs compare the full state, because there no file at all may be written.
+    """
+    is_cache = project_tests.is_runtime_cache
+    return {
+        **workspace,
+        "git_status": "\n".join(
+            line for line in str(workspace.get("git_status") or "").splitlines() if not is_cache(line[2:])
+        ),
+        **{
+            key: {path: value for path, value in (workspace.get(key) or {}).items() if not is_cache(path)}
+            for key in ("content_hashes", "file_catalog")
+        },
+    }
+
+
 _SKELETON_EXCLUDED_DIRS = frozenset({".git", "node_modules", "__pycache__", ".pytest_cache"})
 
 
@@ -4472,6 +4490,40 @@ def record_terminal_failure(state: dict[str, Any]) -> dict[str, Any] | None:
     return state["terminal_failure"]
 
 
+NO_EDITS_PRODUCED = "no_edits_produced"
+_EDIT_REQUEST_RE = re.compile(
+    r"(?i)\b(?:add|build|change|convert|correct|create|debug|delete|edit|extract|fix|generate|implement|improve|insert|"
+    r"make|migrate|modify|move|optimi[sz]e|patch|refactor|remove|rename|replace|rewrite|scaffold|split|update|write)\b"
+)
+_NOT_AN_EDIT_REQUEST_RE = re.compile(
+    r"(?i)^\s*(?:please\s+)?(?:(?:can|could|would) you\s+)?(?:please\s+)?"
+    r"(?:what|why|how|where|which|who|when|is|are|does|do i|should|explain|describe|summari[sz]e|review|analy[sz]e|"
+    r"list|show|tell|run)\b"
+    r"|\b(?:do not|don't|without)\s+(?:edit|chang|modify|writ|touch)\w*\s+(?:any\s+(?:files?|code)|files|anything)\b"
+    r"(?!\s+(?:else|in|other|outside|except))"
+)
+_THEN_EDIT_RE = re.compile(rf"(?i)\b(?:and|then)\s+(?:then\s+)?{_EDIT_REQUEST_RE.pattern[4:]}")
+_EDIT_CLAIM_RE = re.compile(
+    r"(?im)^<<<<<<< SEARCH|^#+\s*(?:summary of changes|changes made|files? changed)\b"
+    r"|\bI(?:'ve| have)? (?:successfully )?(?:updated|created|fixed|modified|edited|added|rewrote|refactored)\s+(?:the\s+)?`"
+)
+
+
+def claims_missing_edits(task: str, response: str, permissions: Iterable[dict[str, Any]] = ()) -> bool:
+    """For a run that changed nothing: True when the request needed an edit or the answer says there was one."""
+    if _EDIT_CLAIM_RE.search(response):
+        return True
+    if any(
+        p.get("decision") == "approved_once"
+        and str(p.get("tool_kind") or "").lower() not in {"read", "search", "think", "fetch"}
+        for p in permissions
+    ):
+        return False  # a command that the user approved may have done the work outside the project's files
+    if _NOT_AN_EDIT_REQUEST_RE.search(task):
+        return bool(_THEN_EDIT_RE.search(task))
+    return bool(_EDIT_REQUEST_RE.search(task))
+
+
 def record_attempt_failure_and_checkpoint(
     *,
     state: dict[str, Any],
@@ -4515,7 +4567,7 @@ def record_attempt_failure_and_checkpoint(
 
     # 1. ALWAYS record provider_diagnostic, exhausted_provider_pools, and CircuitBreakerStore
     #    BEFORE overwriting outcome = "handoff" when partial workspace edits exist.
-    should_record_provider_failure = (
+    should_record_provider_failure = error_category != NO_EDITS_PRODUCED and (  # the route itself works
         initial_outcome in {"provider_failure", "failed"}
         or (
             isinstance(error_category, str)
@@ -5591,7 +5643,7 @@ def compute_workspace_file_hashes(project: Path) -> dict[str, str]:
         return hashes
 
     ignored_dirs = {
-        ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
+        ".git", ".venv", "venv", "node_modules", *project_tests.RUNTIME_CACHE_DIRS,
         "logs", "state", ".idea", ".vscode", ".continue"
     }
 
@@ -5603,7 +5655,7 @@ def compute_workspace_file_hashes(project: Path) -> dict[str, str]:
     for root, dirs, files in os.walk(resolved_proj):
         dirs[:] = [d for d in dirs if d not in ignored_dirs and not d.startswith(".git")]
         for f in files:
-            if f.endswith(".bak") or f.endswith(".pyc") or ".db" in f:
+            if f.endswith(".bak") or project_tests.is_runtime_cache(f) or ".db" in f:
                 continue
             file_path = Path(root) / f
             try:
@@ -5619,6 +5671,11 @@ def compute_workspace_file_hashes(project: Path) -> dict[str, str]:
 
 
 def extract_changed_files(project: Path, target_ctx: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    """The files this run changed, for the UI. Runtime caches are never among them."""
+    return [f for f in _find_changed_files(project, target_ctx) if not project_tests.is_runtime_cache(f["path"])]
+
+
+def _find_changed_files(project: Path, target_ctx: dict[str, Any] | None = None) -> list[dict[str, str]]:
     """Returns files modified during the orchestrator run based on true run state / SHA-256 deltas."""
     if target_ctx is not None:
         src = str(target_ctx.get("resolution_source", "")).lower()
@@ -6114,10 +6171,12 @@ def run_specialist_pipeline(
     scan = threading.Thread(target=lambda: before.update(capture_workspace_state(project)), daemon=True)
     scan.start()
     outcome = pipeline.run()
-    if outcome.status in {"no_plan", "single_file"}:
+    if outcome.status == "no_plan":
         return None, outcome.status
     scan.join()
-    changed, what, uncertain = detect_workspace_changes(before, capture_workspace_state(project))
+    changed, what, uncertain = detect_workspace_changes(
+        without_runtime_caches(before), without_runtime_caches(capture_workspace_state(project))
+    )
     text, complete = outcome.text, outcome.status == "complete"
     state["workspace_check"] = {"changed": changed and not uncertain, "uncertain": uncertain, "detail": redacted_error(what)}
     if changed and not uncertain:
@@ -6784,7 +6843,7 @@ def run(args: argparse.Namespace) -> int:
             if exit_code is not None:
                 return exit_code
             multi_file_run = pipeline_status == "no_plan"
-            provider_streaming.Step("route", "Using the standard agents", "The Architect made no plan for several files").finish()
+            provider_streaming.Step("route", "Using the standard agents", "The Architect made no usable plan").finish()
     if multi_file_run:
         agents = [a for a in agents if get_agent_route_identity(a)[0].lower() != "ollama"]
         local_skipped = "Small local models are not used for requests that cover several files"
@@ -7327,9 +7386,14 @@ def run(args: argparse.Namespace) -> int:
                 print(raw_res_text, flush=True)
             attempt["response"] = redacted_error(raw_res_text)
             attempt["drafts"] = [redacted_error(d)[:4000] for d in getattr(client, "drafts", None) or []]
-            attempt["staged_files"] = list(result.get("staged_files") or [])
+            attempt["staged_files"] = [
+                p for p in result.get("staged_files") or [] if not project_tests.is_runtime_cache(p)
+            ]
             attempt["files_read"] = list(result.get("files_read") or [])
-            staged_contents.update(getattr(client, "staged_contents", None) or {})
+            staged_contents.update({
+                p: text for p, text in (getattr(client, "staged_contents", None) or {}).items()
+                if not project_tests.is_runtime_cache(p)
+            })
             attempt["model_request_sent"] = bool(result.get("model_request_sent", True))
             attempt["agent_request_completed"] = bool(
                 result.get("agent_request_completed", bool(result.get("stop_reason") or result.get("result")))
@@ -7582,6 +7646,9 @@ def run(args: argparse.Namespace) -> int:
                             + str(file_verification.get("error") or "unknown verification failure")
                         )
             post_attempt_workspace = capture_state(project)
+            if not read_only:
+                attempt_baseline_workspace = without_runtime_caches(attempt_baseline_workspace)
+                post_attempt_workspace = without_runtime_caches(post_attempt_workspace)
             has_workspace_changes, change_desc, is_uncertain = detect_workspace_changes(
                 attempt_baseline_workspace, post_attempt_workspace
             )
@@ -7599,6 +7666,21 @@ def run(args: argparse.Namespace) -> int:
                         f"EMPTY_RESPONSE: {model_id} returned no usable answer and made no file edits"
                     )
                 attempt["error_summary"] = classification_error[:400]
+            if (
+                outcome == "complete"
+                and not read_only
+                and not is_evaluation_run
+                and not (staged_files or has_workspace_changes or staged_contents or applied_edits)
+                and not attempt.get("file_editing_verified")
+                and not any(a.get("staged_files") or a.get("file_editing_verified") for a in state["attempts"])
+                and claims_missing_edits(
+                    str(state.get("original_task") or task), response, attempt.get("permission_events") or [])
+            ):
+                # Whatever the answer says, no file was changed or staged, so the next agent has to do the work.
+                outcome = "failed"
+                attempt["error_category"] = NO_EDITS_PRODUCED
+                classification_error = "NO_EDITS_PRODUCED: the agent described a change, but no file was edited or staged"
+                attempt["error_summary"] = classification_error
             applied_edits = applied_edits or has_workspace_changes
             if staged_files and not has_workspace_changes:
                 change_desc = f"{len(staged_files)} file(s) staged for review"
@@ -7885,7 +7967,11 @@ def run(args: argparse.Namespace) -> int:
             if circuit_store is not None and enable_circuit_breaker:
                 if outcome == "complete":
                     circuit_store.record_success(provider, model_id, quota_group)
-                elif outcome in {"failed", "provider_failure"} and not circuit_recorded:
+                elif (
+                    outcome in {"failed", "provider_failure"}
+                    and not circuit_recorded
+                    and attempt.get("error_category") != NO_EDITS_PRODUCED
+                ):
                     circuit_failure = circuit_store.record_failure(
                         provider,
                         model_id,
@@ -8275,7 +8361,8 @@ def run(args: argparse.Namespace) -> int:
             )
             print(f"\nSaved run history: {run_history_path}")
         return 2
-    if not read_only and (staged_contents or applied_edits or local_skipped):
+    only_talked = any(a.get("error_category") == NO_EDITS_PRODUCED for a in state["attempts"])
+    if not read_only and (staged_contents or applied_edits or local_skipped or only_talked):
         # Another model that cannot see the files adds nothing here, so say what exists and what to do next.
         state["finished_at"] = now_iso()
         if staged_contents or applied_edits:
@@ -8286,7 +8373,11 @@ def run(args: argparse.Namespace) -> int:
         else:
             state["status"] = "all_agents_failed"
             record_terminal_failure(state)
-            state["final_response"] = f"No changes were made. {local_skipped}. Try again in a few minutes."
+            reasons = [
+                "NO_EDITS_PRODUCED: an agent described a change but edited no file, so ignore what it says it did"
+            ] if only_talked else []
+            reasons += [str(local_skipped)] if local_skipped else []
+            state["final_response"] = f"No changes were made. {'. '.join(reasons)}. Try again in a few minutes."
         tell_test_result(state["final_response"])
         save_state(state)
         return 2

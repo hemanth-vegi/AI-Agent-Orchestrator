@@ -247,8 +247,6 @@ def test_no_valid_plan_goes_back_to_the_standard_agents(project, monkeypatch):
     run = Run(project, blocked={"copilot"})
     assert run.outcome.status == "no_plan" and not run.staged
     assert models.providers == ["groq"] * 2 + ["nvidia"] * 2 + ["gemini"] * 2
-    Models(monkeypatch, groq=plan("a.py"))
-    assert Run(project).outcome.status == "single_file"
 
 
 def test_plan_is_capped(project, monkeypatch):
@@ -391,6 +389,101 @@ def test_still_failing_tests_end_the_run_with_the_edits_kept(project, monkeypatc
     run = Run(project, tests=[result("failed"), result("failed")])
     assert run.outcome.status == "incomplete" and run.pipeline.staged()[str(project / "b.py")] == "b = 1\n"
     assert run.names == ["a.py", "b.py"]
+
+
+def test_one_file_plan_runs_through_editor_and_verifier(project, monkeypatch):
+    (project / "calc.py").write_bytes(b"def add(a, b):\n    return a + b\n")
+    (project / "test_calc.py").write_bytes(b"from calc import add\n\nassert add(1, 2) == 4\n")
+    models = Models(monkeypatch, groq=plan("test_calc.py"), cohere="no code here",
+                    cloudflare=patch("assert add(1, 2) == 4", "assert add(1, 2) == 3"))
+    run = Run(project, "Fix test_calc.py so it matches calc.py. Do not modify c.txt.", tests=[result("passed", "1 passed")])
+    assert models.providers == ["groq", "cohere", "cloudflare"]
+    assert run.staged == [("test_calc.py", "from calc import add\n\nassert add(1, 2) == 3\n")]
+    # The editor sees the code that the file has to match, marked as not to be edited.
+    prompt = models.prompts[1][1]["content"]
+    assert "Do not edit them" in prompt and "return a + b" in prompt
+    assert run.outcome.status == "complete" and "Staged 1 of 1 file for" in run.outcome.text
+    assert "`c.txt`" not in run.outcome.text  # the request itself protects it, so it needs no mention
+
+
+PYTEST_OUTPUT = """\
+=================================== FAILURES ===================================
+_____________________ TestArchiver.test_creates_correct_zip _____________________
+
+    def test_creates_correct_zip(self):
+>       with zipfile.ZipFile(zip_path, 'r') as zf:
+
+test_archiver.py:81:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+C:\\Python311\\Lib\\zipfile.py:1295: in __init__
+    self.fp = io.open(file, filemode)
+E   FileNotFoundError: [Errno 2] No such file or directory: 'logs.zip'
+
+/usr/lib/python3.11/zipfile.py:1295: FileNotFoundError
+_____________________________ test_code_raises _____________________________
+test_archiver.py:90: in test_code_raises
+    archive_old_logs(".")
+pkg/archiver.py:12: in archive_old_logs
+    raise KeyError(1)
+E   KeyError: 1
+_____________________________ test_plain _____________________________
+>       assert 1 == 2
+E       assert 1 == 2
+
+test_archiver.py:95: AssertionError
+=========================== short test summary info ============================
+FAILED test_archiver.py::TestArchiver::test_creates_correct_zip - FileNotFoundError
+"""
+UNITTEST_OUTPUT = """\
+======================================================================
+ERROR: test_zip (test_archiver.TestArchiver.test_zip)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "test_archiver.py", line 81, in test_zip
+    with zipfile.ZipFile(zip_path) as zf:
+  File "C:\\Python311\\Lib\\zipfile.py", line 1295, in __init__
+    self.fp = io.open(file, filemode)
+FileNotFoundError: [Errno 2] No such file or directory: 'logs.zip'
+"""
+
+
+def test_failure_origins():
+    assert sp.failure_origins(PYTEST_OUTPUT) == [
+        ("test_archiver.py", "FileNotFoundError"), ("pkg/archiver.py", "KeyError"), ("test_archiver.py", "AssertionError")]
+    assert sp.failure_origins(UNITTEST_OUTPUT) == [("test_archiver.py", "FileNotFoundError")]
+    assert sp.failure_origins("no traceback") == []
+
+
+def archiver_editor(messages):
+    text = messages[1]["content"]
+    if "PROBLEM TO FIX NOW" in text:
+        return patch("open('logs.zip')", "open('new.zip')") if "FILE: test_archiver.py" in text else patch("x = 1", "x = 2")
+    return fenced("open('logs.zip')") if "FILE: test_archiver.py" in text else fenced("x = 1")
+
+
+@pytest.mark.parametrize("diagnosis", [
+    '{"file": "test_archiver.py", "fix": "open the returned path"}', '{"file": "", "fix": ""}', None])
+def test_an_error_in_the_test_itself_repairs_the_test(project, monkeypatch, diagnosis):
+    answers = {"nvidia": diagnosis} if diagnosis else {}
+    models = Models(monkeypatch, groq=[plan("archiver.py", "test_archiver.py"), "no json"], cohere=archiver_editor, **answers)
+    failed = result("failed", output=UNITTEST_OUTPUT)
+    run = Run(project, "Create archiver.py and test_archiver.py; name the zip logs-DATE.zip",
+              tests=[failed, result("passed", "1 passed")])
+    assert run.outcome.status == "complete" and run.staged[-1] == ("test_archiver.py", "open('new.zip')\n")
+    assert run.names == ["archiver.py", "test_archiver.py", "test_archiver.py"]
+    asked = models.prompts[models.providers.index("nvidia")][1]["content"]
+    assert "logs-DATE.zip" in asked and "FileNotFoundError raised in test_archiver.py" in asked
+    assert "--- archiver.py ---" in asked and "--- test_archiver.py ---" in asked
+    assert "x = 1" in models.prompts[-1][1]["content"] and sp.KEEP_TESTS in models.prompts[-1][1]["content"]
+
+
+def test_code_and_its_test_can_each_be_repaired_once(project, monkeypatch):
+    models = Models(monkeypatch, groq=plan("archiver.py", "test_archiver.py"), cohere=archiver_editor,
+                    nvidia=['{"file": "archiver.py", "fix": "x"}', '{"file": "test_archiver.py", "fix": "y"}'])
+    failed = result("failed", output=UNITTEST_OUTPUT)
+    run = Run(project, "Create archiver.py and test_archiver.py", tests=[failed, failed, failed])
+    assert run.names == ["archiver.py", "test_archiver.py", "archiver.py", "test_archiver.py"]
+    assert models.providers.count("nvidia") == 2 and len(run.tested) == 3 and run.outcome.status == "incomplete"
 
 
 # ---------------------------------------------------------------- cost policy, local models, telemetry

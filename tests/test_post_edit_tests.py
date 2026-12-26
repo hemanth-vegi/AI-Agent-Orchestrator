@@ -358,6 +358,39 @@ def test_run_reports_passing_tests(project):
     assert tree(project) == before
 
 
+# Like AGENT, but an empty script entry means that it only talks. It always leaves a bytecode file behind.
+TALKING_AGENT = AGENT.replace(
+    'say("\\n" + json.dumps(', """cache = target.parent / "__pycache__"
+        cache.mkdir(exist_ok=True)
+        (cache / "calc.cpython-311.pyc").write_bytes(os.urandom(16))
+        if texts[0]: say("\\\\n" + json.dumps(""".replace("\\\\", "\\"), 1,
+).replace("import ", "import os, ", 1).replace(
+    '"ANSWER %d', '"### Summary of Changes\\nI updated `calc.py` as requested. ANSWER %d', 1)
+
+
+def changed_paths(events):
+    return [f["path"] for e in events if e.get("type") == "files_changed" for f in e["files"]]
+
+
+def test_answer_without_edits_fails_over(project):
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    done, state, events, text, prompts, _ = run_orchestrator(project, [""], [GOOD], agent_source=TALKING_AGENT)
+    first, second = state["attempts"]
+    assert (first["outcome"], first["error_category"]) == ("failed", "no_edits_produced"), done.stdout + done.stderr
+    assert "NO_EDITS_PRODUCED" in first["error"] and not first["staged_files"] and not first["file_editing_verified"]
+    assert "circuit_breaker" not in first  # the route works, so it gets no cooldown
+    assert second["outcome"] == "complete" and state["status"] == "completed" and done.returncode == 0
+    assert any(e.get("type") == "failover_event" for e in events)
+    assert (project / "__pycache__").is_dir() and not any("pycache" in p for p in changed_paths(events))
+    assert not any("pycache" in p for p in state["run_modified_files"])
+
+
+def test_answer_without_edits_from_the_last_agent_is_a_failure(project):
+    done, state, events, text, _, _ = run_orchestrator(project, [""], agent_source=TALKING_AGENT)
+    assert done.returncode == 2 and state["status"] == "all_agents_failed", done.stdout + done.stderr
+    assert "NO_EDITS_PRODUCED" in text and not changed_paths(events)
+
+
 def test_run_repairs_once_with_the_same_agent(project):
     done, state, events, text, prompts, steps = run_orchestrator(project, [BROKEN, GOOD], [GOOD])
     assert done.returncode == 0 and state["status"] == "completed", done.stdout + done.stderr
