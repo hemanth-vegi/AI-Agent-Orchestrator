@@ -464,8 +464,12 @@ def hash_path_safe(
     full_p: Path,
     workspace_root: Path,
     max_bytes: int = MAX_WORKSPACE_BYTES,
+    checked_dirs: dict[str, Path] | None = None,
 ) -> tuple[str, int]:
     """Safely hash a file, symlink, or junction without traversing outside workspace_root.
+
+    ``checked_dirs`` remembers resolved folders during one scan. Resolving a path is slow on Windows, and a
+    file that is not a link is inside the workspace exactly when its folder is.
 
     Returns (hash_str, file_size).
     """
@@ -476,7 +480,11 @@ def hash_path_safe(
         lexical_root = Path(os.path.abspath(str(workspace_root)))
         full_p_loc = Path(os.path.abspath(str(full_p)))
         full_p_loc.relative_to(lexical_root)
-        resolved_root = workspace_root.resolve(strict=True)
+        dirs = checked_dirs if checked_dirs is not None else {}
+        root_key = str(workspace_root)
+        if root_key not in dirs:
+            dirs[root_key] = workspace_root.resolve(strict=True)
+        resolved_root = dirs[root_key]
     except Exception as exc:
         raise OSError(f"Boundary check failed for '{full_p}': {exc}") from exc
 
@@ -491,7 +499,10 @@ def hash_path_safe(
         return link_hash, 0
 
     try:
-        resolved_p = full_p.resolve()
+        parent_key = str(full_p_loc.parent)
+        if parent_key not in dirs:
+            dirs[parent_key] = full_p_loc.parent.resolve()
+        resolved_p = dirs[parent_key] / full_p_loc.name
         if not resolved_p.is_relative_to(resolved_root):
             raise PermissionError(
                 f"Path boundary violation: '{full_p}' resolves to '{resolved_p}' outside workspace '{resolved_root}'"
@@ -507,8 +518,44 @@ def hash_path_safe(
         raise OSError(f"Cannot read/hash '{full_p}': {exc}") from exc
 
 
+def capture_workspace_metadata(project: Path) -> dict[str, Any]:
+    """Like capture_workspace_state, but tells files apart by size and times instead of reading them.
+
+    Only for runs whose agent has no way to write files. A folder listing already holds the sizes and times on
+    Windows, so this takes a fraction of a second where hashing a .venv takes many.
+    """
+    catalog: dict[str, tuple[int, int]] = {}
+    state_rec: dict[str, Any] = {
+        "is_git": False, "valid": True, "error": None, "git_status": "", "staged_hash": "", "unstaged_hash": "",
+        "content_hashes": {}, "file_catalog": catalog, "scanned_files": 0, "scanned_bytes": 0,
+    }
+    # Links are never followed, so every path below the resolved root is already resolved.
+    root = os.path.realpath(project)
+    internal = {os.path.normcase(os.path.realpath(folder)) for folder in (STATE_DIR, LOG_DIR)}
+    pending = [root]
+    try:
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    info = entry.stat(follow_symlinks=False)
+                    is_link = entry.is_symlink() or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+                    if entry.is_dir(follow_symlinks=False) and not is_link:
+                        if entry.name != ".git" and os.path.normcase(entry.path) not in internal:
+                            pending.append(entry.path)
+                        continue
+                    relative = os.path.relpath(entry.path, root).replace("\\", "/")
+                    catalog[relative] = (info.st_size, info.st_mtime_ns)
+                    state_rec["scanned_bytes"] += info.st_size
+    except OSError as exc:
+        state_rec["valid"] = False
+        state_rec["error"] = f"Workspace listing failed: {exc}"
+    state_rec["scanned_files"] = len(catalog)
+    return state_rec
+
+
 def capture_workspace_state(project: Path) -> dict[str, Any]:
     """Capture an authoritative baseline of workspace changes before/after each attempt."""
+    checked_dirs: dict[str, Path] = {}
     state_rec: dict[str, Any] = {
         "is_git": is_git_workspace(project),
         "valid": True,
@@ -583,14 +630,12 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
             content_hashes: dict[str, str] = {}
 
             def process_candidate_file(rel_str: str, file_p: Path) -> None:
+                # Callers have already left out the orchestrator's own state and log folders.
                 nonlocal total_files, total_bytes
-                link_entry = is_symlink_or_junction(file_p)
-                if not link_entry and is_orchestrator_internal_path(file_p):
-                    return
                 total_files += 1
                 if total_files > MAX_WORKSPACE_FILES:
                     raise ValueError(f"Workspace exceeds file safety limit ({MAX_WORKSPACE_FILES} files)")
-                f_hash, f_size = hash_path_safe(file_p, resolved_proj)
+                f_hash, f_size = hash_path_safe(file_p, resolved_proj, checked_dirs=checked_dirs)
                 total_bytes += f_size
                 if total_bytes > MAX_WORKSPACE_BYTES:
                     raise ValueError(f"Workspace exceeds byte safety limit ({MAX_WORKSPACE_BYTES} bytes)")
@@ -659,6 +704,8 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
                 raise OSError(f"Directory walk access error: {exc}") from exc
 
             for root, dirs, files in os.walk(project, followlinks=False, onerror=walk_error_handler):
+                if Path(root) == project and is_orchestrator_internal_path(project):
+                    break
                 sub_dirs = []
                 for d in dirs:
                     dir_full = Path(root) / d
@@ -672,7 +719,7 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
                         total_files += 1
                         if total_files > MAX_WORKSPACE_FILES:
                             raise ValueError(f"Workspace exceeds file safety limit ({MAX_WORKSPACE_FILES} files)")
-                        f_hash, f_size = hash_path_safe(dir_full, resolved_proj)
+                        f_hash, f_size = hash_path_safe(dir_full, resolved_proj, checked_dirs=checked_dirs)
                         total_bytes += f_size
                         if total_bytes > MAX_WORKSPACE_BYTES:
                             raise ValueError(f"Workspace exceeds byte safety limit ({MAX_WORKSPACE_BYTES} bytes)")
@@ -684,9 +731,6 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
 
                 for f in files:
                     full_p = Path(root) / f
-                    link_entry = is_symlink_or_junction(full_p)
-                    if not link_entry and is_orchestrator_internal_path(full_p):
-                        continue
                     total_files += 1
                     if total_files > MAX_WORKSPACE_FILES:
                         raise ValueError(f"Workspace exceeds file safety limit ({MAX_WORKSPACE_FILES} files)")
@@ -694,7 +738,7 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
                         rel = str(full_p.relative_to(project)).replace("\\", "/")
                         entry_stat = full_p.lstat()
                         catalog[rel] = (entry_stat.st_size, int(entry_stat.st_mtime_ns))
-                        f_hash, f_size = hash_path_safe(full_p, resolved_proj)
+                        f_hash, f_size = hash_path_safe(full_p, resolved_proj, checked_dirs=checked_dirs)
                         total_bytes += f_size
                         if total_bytes > MAX_WORKSPACE_BYTES:
                             raise ValueError(f"Workspace exceeds byte safety limit ({MAX_WORKSPACE_BYTES} bytes)")
@@ -1254,6 +1298,11 @@ def save_state(state: dict[str, Any]) -> None:
             pass
 
 
+def _current_attempt_number(state: dict[str, Any]) -> int:
+    """The running attempt, or the last finished one, whose number is its place in the attempts list."""
+    return int(state.get("active_attempt_number") or max(1, len(state.get("attempts", []))))
+
+
 def record_event(
     state: dict[str, Any],
     event_type: str,
@@ -1276,7 +1325,7 @@ def record_event(
         "event_type": event_type,
         "run_id": state.get("run_id"),
         "timestamp": now_iso(),
-        "attempt_number": attempt_number or (len(state.get("attempts", [])) + 1 if agent_name else None),
+        "attempt_number": attempt_number or (_current_attempt_number(state) if agent_name else None),
         "agent_name": agent_name,
         "provider": provider,
         "model_id": model_id,
@@ -4651,7 +4700,8 @@ def compose_prompt(
             "[MODE: READ-ONLY Q&A / CHAT EXPLANATION]\n"
             "You are in Chat/Explanation mode. Answer the user's questions, explain code, or provide code snippets directly in chat.\n"
             "Do NOT modify any files on disk, do NOT create new files, and do NOT invoke destructive actions; writes are blocked. Reading files is allowed.\n"
-            "If the user prompt is a greeting or lacks specific technical requirements, respond conversationally and ask for clarification.\n"
+            "If the user asks what this project is or how it works, first @@READ@@ README.md, or the main entry file if there is none, "
+            "then explain it from what you read. Never guess from file names, and do not ask which part they mean.\n"
             "End your response with ORCHESTRATOR_STATUS: COMPLETE."
         )
     if execution_mode == "plan":
@@ -4667,6 +4717,8 @@ def compose_prompt(
 
     parts.extend([
         "RULES: Never select or recommend paid plans, paid models, overages, or billing. Never expose credentials. Do not undo earlier work without inspecting it. Use project-local changes only. Reading files in the workspace and proposing edits is already permitted, so never ask for that in your answer; other tools ask through the normal ACP permission flow.",
+        "INTENT TRIAGE: If the user prompt is a greeting, respond conversationally."
+        if read_only else
         "INTENT TRIAGE: If the user prompt is a greeting or lacks specific technical requirements, respond conversationally and ask for clarification. Do NOT attempt to modify files unless explicit technical instructions are provided.",
     ])
     if not read_only:
@@ -4909,11 +4961,21 @@ def command_health(cfg: dict[str, Any]) -> int:
     return 0 if all_ok else 1
 
 
-def add_copilot_allowance(agents: list[dict[str, Any]]) -> None:
-    """Give an enabled Copilot route its current free balance, which the zero-cost policy requires."""
+def add_copilot_allowance(agents: list[dict[str, Any]], only_agent: str = "") -> None:
+    """Give an enabled Copilot route its free balance, which the zero-cost policy requires.
+
+    Asking GitHub takes seconds, and most runs never reach Copilot. A positive balance from the last day is
+    enough to keep it in the lineup, because run() reads the balance again just before Copilot is used.
+    A run restricted to Copilot has no such second check, so it always starts from a current balance.
+    """
+    if only_agent and only_agent.casefold() != "copilot":
+        return
     for agent in agents:
         if agent.get("name") == "copilot" and agent.get("enabled", True) and "included_allowance_verified" not in agent:
-            agent.update(provider_policy.copilot_allowance(STATE_DIR))
+            allowance = {} if only_agent else provider_policy.copilot_allowance(STATE_DIR, max_age=86400)
+            if not provider_policy.evaluate_route({**agent, **allowance}).eligible:
+                allowance = provider_policy.copilot_allowance(STATE_DIR)
+            agent.update(allowance)
 
 
 def is_zero_cost_agent(
@@ -5964,9 +6026,9 @@ def run(args: argparse.Namespace) -> int:
     if args.self_test:
         return self_test()
 
-    add_copilot_allowance(cfg.get("agents", []))
     is_untitled = False
     requested_agent = str(getattr(args, "agent", "") or "").strip()
+    add_copilot_allowance(cfg.get("agents", []), requested_agent)
     eval_provider = payload.get("evaluate_provider") or getattr(args, "evaluate_provider", None)
     is_evaluation_run = bool(eval_provider == "nvidia")
 
@@ -6630,7 +6692,13 @@ def run(args: argparse.Namespace) -> int:
         except Exception:
             baseline_deleted_lines = 0
 
-        attempt_baseline_workspace = capture_workspace_state(project)
+        # In Ask and Plan runs our own bridge and local agent have no write tools, so comparing file sizes and
+        # times is enough. Hashing every file, including .venv, held up each answer by a minute.
+        # Other agents run their own tools, so for them the contents are always compared.
+        capture_state = (
+            capture_workspace_metadata if read_only and agent.get("type") == "cline_cli" else capture_workspace_state
+        )
+        attempt_baseline_workspace = capture_state(project)
         if not attempt_baseline_workspace.get("valid"):
             attempt_baseline_workspace = {
                 "is_git": is_git_workspace(project),
@@ -7250,7 +7318,7 @@ def run(args: argparse.Namespace) -> int:
                             "The agent reported completion, but the intended file change could not be verified: "
                             + str(file_verification.get("error") or "unknown verification failure")
                         )
-            post_attempt_workspace = capture_workspace_state(project)
+            post_attempt_workspace = capture_state(project)
             has_workspace_changes, change_desc, is_uncertain = detect_workspace_changes(
                 attempt_baseline_workspace, post_attempt_workspace
             )
@@ -7527,7 +7595,9 @@ def run(args: argparse.Namespace) -> int:
                 attempt["duration_seconds"] = max(0.0, (finish_dt - start_dt).total_seconds())
             except (KeyError, TypeError, ValueError):
                 attempt["duration_seconds"] = None
-            attempt["post_task_git_snapshot"] = git_snapshot(project)
+            attempt["post_task_git_snapshot"] = (
+                last_snapshot if read_only and not has_workspace_changes else git_snapshot(project)
+            )
             state["attempts"].append(attempt)
             if circuit_store is not None and enable_circuit_breaker:
                 if outcome == "complete":
@@ -7657,7 +7727,7 @@ def run(args: argparse.Namespace) -> int:
                     )
                 return 2
 
-            post_exc_workspace = capture_workspace_state(project)
+            post_exc_workspace = capture_state(project)
             has_exc_changes, exc_change_desc, exc_uncertain = detect_workspace_changes(
                 attempt_baseline_workspace, post_exc_workspace
             )

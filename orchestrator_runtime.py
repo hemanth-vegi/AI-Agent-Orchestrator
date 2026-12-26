@@ -407,6 +407,8 @@ def record_finished_attempts(state_dir: Path, state: Mapping[str, Any]) -> None:
     attempts = state.get("attempts", [])
     if not isinstance(attempts, list):
         return
+    if not any(isinstance(attempt, Mapping) and attempt.get("finished_at") for attempt in attempts):
+        return  # called on every state save, and the history file is large
     path = state_dir / "route_performance.json"
     data = _read_json(path, {"schema_version": 1, "attempts": []})
     rows = data.setdefault("attempts", [])
