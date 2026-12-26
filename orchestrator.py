@@ -52,10 +52,11 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
@@ -369,7 +370,7 @@ def git_snapshot(project: Path) -> dict[str, str]:
 
 MAX_WORKSPACE_FILES = 25000
 MAX_WORKSPACE_BYTES = 500 * 1024 * 1024  # 500 MB
-WORKSPACE_HASH_CHUNK_SIZE = 65536  # 64 KB
+WORKSPACE_HASH_CHUNK_SIZE = 65536  # 64 KB; larger reads are slower on the many small files
 
 
 def is_orchestrator_internal_path(p: Path) -> bool:
@@ -396,7 +397,7 @@ def hash_file_streaming(file_path: Path, max_bytes: int = MAX_WORKSPACE_BYTES) -
     """Compute streaming SHA-256 hash of a file using 64KB chunks."""
     h = hashlib.sha256()
     total = 0
-    with open(file_path, "rb") as f:
+    with open(file_path, "rb", buffering=0) as f:
         while True:
             chunk = f.read(WORKSPACE_HASH_CHUNK_SIZE)
             if not chunk:
@@ -461,36 +462,34 @@ def is_symlink_or_junction(p: Path | str) -> bool:
 
 
 def hash_path_safe(
-    full_p: Path,
+    full_p: Path | str,
     workspace_root: Path,
     max_bytes: int = MAX_WORKSPACE_BYTES,
-    checked_dirs: dict[str, Path] | None = None,
+    checked_dirs: set[str] | None = None,
 ) -> tuple[str, int]:
     """Safely hash a file, symlink, or junction without traversing outside workspace_root.
 
-    ``checked_dirs`` remembers resolved folders during one scan. Resolving a path is slow on Windows, and a
-    file that is not a link is inside the workspace exactly when its folder is.
+    ``checked_dirs`` remembers the folders one scan has already found to be inside the workspace. Resolving a
+    path is slow on Windows, and a file that is not a link is inside the workspace exactly when its folder is.
 
     Returns (hash_str, file_size).
     """
     # Check lexical containment before inspecting or opening the candidate. This
     # does not dereference the candidate itself, so an in-workspace symlink can be
     # hashed as a link without reading its target.
-    try:
-        lexical_root = Path(os.path.abspath(str(workspace_root)))
-        full_p_loc = Path(os.path.abspath(str(full_p)))
-        full_p_loc.relative_to(lexical_root)
-        dirs = checked_dirs if checked_dirs is not None else {}
-        root_key = str(workspace_root)
-        if root_key not in dirs:
-            dirs[root_key] = workspace_root.resolve(strict=True)
-        resolved_root = dirs[root_key]
-    except Exception as exc:
-        raise OSError(f"Boundary check failed for '{full_p}': {exc}") from exc
-
-    if is_symlink_or_junction(full_p):
+    full = os.path.abspath(full_p)
+    parent, name = os.path.split(full)
+    folder_checked = checked_dirs is not None and parent in checked_dirs
+    if not folder_checked:
         try:
-            link_dest = os.readlink(str(full_p))
+            Path(full).relative_to(os.path.abspath(workspace_root))
+            resolved_root = workspace_root.resolve(strict=True)
+        except Exception as exc:
+            raise OSError(f"Boundary check failed for '{full_p}': {exc}") from exc
+
+    if is_symlink_or_junction(full):
+        try:
+            link_dest = os.readlink(full)
         except OSError as exc:
             raise OSError(f"Cannot read symlink/junction '{full_p}': {exc}") from exc
         # Return a hash representing the symlink/junction target itself so re-targeting is detected
@@ -498,24 +497,76 @@ def hash_path_safe(
         link_hash = hashlib.sha256(f"LINK:{link_dest}".encode("utf-8")).hexdigest()
         return link_hash, 0
 
-    try:
-        parent_key = str(full_p_loc.parent)
-        if parent_key not in dirs:
-            dirs[parent_key] = full_p_loc.parent.resolve()
-        resolved_p = dirs[parent_key] / full_p_loc.name
-        if not resolved_p.is_relative_to(resolved_root):
-            raise PermissionError(
-                f"Path boundary violation: '{full_p}' resolves to '{resolved_p}' outside workspace '{resolved_root}'"
-            )
-    except Exception as exc:
-        raise OSError(f"Boundary check failed for '{full_p}': {exc}") from exc
+    if not folder_checked:
+        try:
+            resolved_p = Path(parent).resolve() / name
+            if not resolved_p.is_relative_to(resolved_root):
+                raise PermissionError(
+                    f"Path boundary violation: '{full_p}' resolves to '{resolved_p}' outside workspace '{resolved_root}'"
+                )
+        except Exception as exc:
+            raise OSError(f"Boundary check failed for '{full_p}': {exc}") from exc
+        if checked_dirs is not None:
+            checked_dirs.add(parent)
 
     try:
-        size = full_p.stat().st_size
-        file_hash = hash_file_streaming(full_p, max_bytes=max_bytes)
+        size = os.stat(full).st_size
+        file_hash = hash_file_streaming(Path(full), max_bytes=max_bytes)
         return file_hash, size
     except Exception as exc:
         raise OSError(f"Cannot read/hash '{full_p}': {exc}") from exc
+
+
+def _iter_workspace_files(folder: Path) -> Iterator[str]:
+    """Every file and link under ``folder``. Links are not followed; .git and our own state and logs are left out."""
+    internal = {os.path.normcase(os.path.realpath(own)) for own in (STATE_DIR, LOG_DIR)}
+    pending = [str(folder)]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as listing:
+                entries = [(entry.path, entry.name, entry.is_dir(follow_symlinks=False)) for entry in listing]
+        except OSError as exc:
+            raise OSError(f"Directory walk access error: {exc}") from exc
+        for path, name, is_dir in entries:
+            if not is_dir:
+                yield path
+            elif name == ".git":
+                continue
+            elif is_symlink_or_junction(path):
+                yield path
+            elif os.path.normcase(path) not in internal:
+                pending.append(path)
+
+
+def _hash_workspace_files(paths: Iterable[str], project: Path, state_rec: dict[str, Any], catalog: bool = False) -> None:
+    """Hash the full contents of ``paths`` into ``state_rec``. Any unreadable file or exceeded limit raises."""
+    listed: list[str] = []
+    for path in paths:
+        listed.append(path)
+        if len(listed) > MAX_WORKSPACE_FILES:
+            raise ValueError(f"Workspace exceeds file safety limit ({MAX_WORKSPACE_FILES} files)")
+    resolved_root = project.resolve()
+    checked_dirs: set[str] = set()
+
+    def inspect(path: str) -> tuple[str, int, tuple[int, int] | None]:
+        info = os.lstat(path) if catalog else None
+        file_hash, size = hash_path_safe(path, resolved_root, checked_dirs=checked_dirs)
+        return file_hash, size, (info.st_size, info.st_mtime_ns) if info else None
+
+    # Reading and hashing release the interpreter lock, so threads give a real speed-up here.
+    pool = ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 1))
+    try:
+        for path, (file_hash, size, entry) in zip(listed, pool.map(inspect, listed)):
+            state_rec["scanned_bytes"] += size
+            if state_rec["scanned_bytes"] > MAX_WORKSPACE_BYTES:
+                raise ValueError(f"Workspace exceeds byte safety limit ({MAX_WORKSPACE_BYTES} bytes)")
+            relative = os.path.relpath(path, project).replace("\\", "/")
+            state_rec["content_hashes"][relative] = file_hash
+            if entry is not None:
+                state_rec["file_catalog"][relative] = entry
+    finally:
+        pool.shutdown(cancel_futures=True)
+    state_rec["scanned_files"] = len(listed)
 
 
 def capture_workspace_metadata(project: Path) -> dict[str, Any]:
@@ -555,7 +606,6 @@ def capture_workspace_metadata(project: Path) -> dict[str, Any]:
 
 def capture_workspace_state(project: Path) -> dict[str, Any]:
     """Capture an authoritative baseline of workspace changes before/after each attempt."""
-    checked_dirs: dict[str, Path] = {}
     state_rec: dict[str, Any] = {
         "is_git": is_git_workspace(project),
         "valid": True,
@@ -568,7 +618,6 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
         "scanned_files": 0,
         "scanned_bytes": 0,
     }
-    resolved_proj = project.resolve()
 
     if state_rec["is_git"]:
         if not shutil.which("git"):
@@ -625,68 +674,26 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
                 return state_rec
             state_rec["unstaged_hash"] = hashlib.sha256((p_diff.stdout or "").encode("utf-8")).hexdigest()
 
-            total_files = 0
-            total_bytes = 0
-            content_hashes: dict[str, str] = {}
-
-            def process_candidate_file(rel_str: str, file_p: Path) -> None:
-                # Callers have already left out the orchestrator's own state and log folders.
-                nonlocal total_files, total_bytes
-                total_files += 1
-                if total_files > MAX_WORKSPACE_FILES:
-                    raise ValueError(f"Workspace exceeds file safety limit ({MAX_WORKSPACE_FILES} files)")
-                f_hash, f_size = hash_path_safe(file_p, resolved_proj, checked_dirs=checked_dirs)
-                total_bytes += f_size
-                if total_bytes > MAX_WORKSPACE_BYTES:
-                    raise ValueError(f"Workspace exceeds byte safety limit ({MAX_WORKSPACE_BYTES} bytes)")
-                content_hashes[rel_str.replace("\\", "/")] = f_hash
-
-            def walk_error_handler(exc: OSError) -> None:
-                raise OSError(f"Directory walk access error: {exc}") from exc
-
-            for raw_line in state_rec["git_status"].splitlines():
-                line = raw_line.rstrip("\r\n")
-                if not line or len(line) < 4:
-                    continue
-                prefix = line[:2]
-                if prefix in {"??", "!!"}:
+            # git covers tracked files. Everything it does not track, ignored folders included, is hashed in full.
+            def untracked_files() -> Iterator[str]:
+                for raw_line in state_rec["git_status"].splitlines():
+                    line = raw_line.rstrip("\r\n")
+                    if len(line) < 4 or line[:2] not in {"??", "!!"}:
+                        continue
                     path_part = line[3:].strip()
                     if path_part.startswith('"') and path_part.endswith('"'):
                         path_part = path_part[1:-1]
                     item_path = project / path_part
                     if is_symlink_or_junction(item_path):
-                        process_candidate_file(path_part, item_path)
+                        yield str(item_path)
                     elif is_orchestrator_internal_path(item_path):
                         continue
                     elif item_path.is_file():
-                        process_candidate_file(path_part, item_path)
+                        yield str(item_path)
                     elif item_path.is_dir():
-                        for root, dirs, files in os.walk(item_path, followlinks=False, onerror=walk_error_handler):
-                            sub_dirs = []
-                            for d in dirs:
-                                dir_full = Path(root) / d
-                                if d == ".git":
-                                    continue
-                                if is_symlink_or_junction(dir_full):
-                                    try:
-                                        rel_junc = str(dir_full.relative_to(project))
-                                    except ValueError:
-                                        rel_junc = str(dir_full)
-                                    process_candidate_file(rel_junc, dir_full)
-                                elif not is_orchestrator_internal_path(dir_full):
-                                    sub_dirs.append(d)
-                            dirs[:] = sub_dirs
-                            for f in files:
-                                f_full = Path(root) / f
-                                try:
-                                    f_rel = str(f_full.relative_to(project))
-                                except ValueError:
-                                    f_rel = str(f_full)
-                                process_candidate_file(f_rel, f_full)
+                        yield from _iter_workspace_files(item_path)
 
-            state_rec["content_hashes"] = content_hashes
-            state_rec["scanned_files"] = total_files
-            state_rec["scanned_bytes"] = total_bytes
+            _hash_workspace_files(untracked_files(), project, state_rec)
 
         except Exception as exc:
             state_rec["valid"] = False
@@ -695,61 +702,8 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
 
     else:
         try:
-            total_files = 0
-            total_bytes = 0
-            content_hashes = {}
-            catalog: dict[str, tuple[int, int]] = {}
-
-            def walk_error_handler(exc: OSError) -> None:
-                raise OSError(f"Directory walk access error: {exc}") from exc
-
-            for root, dirs, files in os.walk(project, followlinks=False, onerror=walk_error_handler):
-                if Path(root) == project and is_orchestrator_internal_path(project):
-                    break
-                sub_dirs = []
-                for d in dirs:
-                    dir_full = Path(root) / d
-                    if d == ".git":
-                        continue
-                    if is_symlink_or_junction(dir_full):
-                        try:
-                            rel_junc = str(dir_full.relative_to(project)).replace("\\", "/")
-                        except ValueError:
-                            rel_junc = str(dir_full).replace("\\", "/")
-                        total_files += 1
-                        if total_files > MAX_WORKSPACE_FILES:
-                            raise ValueError(f"Workspace exceeds file safety limit ({MAX_WORKSPACE_FILES} files)")
-                        f_hash, f_size = hash_path_safe(dir_full, resolved_proj, checked_dirs=checked_dirs)
-                        total_bytes += f_size
-                        if total_bytes > MAX_WORKSPACE_BYTES:
-                            raise ValueError(f"Workspace exceeds byte safety limit ({MAX_WORKSPACE_BYTES} bytes)")
-                        catalog[rel_junc] = (f_size, 0)
-                        content_hashes[rel_junc] = f_hash
-                    elif not is_orchestrator_internal_path(dir_full):
-                        sub_dirs.append(d)
-                dirs[:] = sub_dirs
-
-                for f in files:
-                    full_p = Path(root) / f
-                    total_files += 1
-                    if total_files > MAX_WORKSPACE_FILES:
-                        raise ValueError(f"Workspace exceeds file safety limit ({MAX_WORKSPACE_FILES} files)")
-                    try:
-                        rel = str(full_p.relative_to(project)).replace("\\", "/")
-                        entry_stat = full_p.lstat()
-                        catalog[rel] = (entry_stat.st_size, int(entry_stat.st_mtime_ns))
-                        f_hash, f_size = hash_path_safe(full_p, resolved_proj, checked_dirs=checked_dirs)
-                        total_bytes += f_size
-                        if total_bytes > MAX_WORKSPACE_BYTES:
-                            raise ValueError(f"Workspace exceeds byte safety limit ({MAX_WORKSPACE_BYTES} bytes)")
-                        content_hashes[rel] = f_hash
-                    except Exception as exc:
-                        raise OSError(f"Cannot inspect/hash file '{full_p}': {exc}") from exc
-
-            state_rec["content_hashes"] = content_hashes
-            state_rec["file_catalog"] = catalog
-            state_rec["scanned_files"] = total_files
-            state_rec["scanned_bytes"] = total_bytes
+            if not is_orchestrator_internal_path(project):
+                _hash_workspace_files(_iter_workspace_files(project), project, state_rec, catalog=True)
 
         except Exception as exc:
             state_rec["valid"] = False

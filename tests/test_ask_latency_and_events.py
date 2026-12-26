@@ -17,8 +17,8 @@ def cloud_agent(name, provider, model):
     return {"name": name, "type": "cline_cli", "command": "node", "args": args}
 
 
-def run_ask(monkeypatch, tmp_path, texts, on_run=lambda project: None):
-    """Run an Ask turn against a fake agent that gives one of ``texts`` per attempt; return the saved state."""
+def run_ask(monkeypatch, tmp_path, texts, on_run=lambda project: None, chat_mode="ask", agents=None):
+    """Run a turn against a fake agent that gives one of ``texts`` per attempt; return the saved state."""
     project = tmp_path / "project"
     project.mkdir()
     (project / "main.py").write_text("x = 1\n", encoding="utf-8")
@@ -36,7 +36,7 @@ def run_ask(monkeypatch, tmp_path, texts, on_run=lambda project: None):
                 "agent_request_completed": True, "agent_response_received": True,
             }
 
-    agents = [cloud_agent("one", "gemini", "gemini-3.5-flash-lite"), cloud_agent("two", "groq", "llama-3.3-70b-versatile")]
+    agents = agents or [cloud_agent("one", "gemini", "gemini-3.5-flash-lite"), cloud_agent("two", "groq", "llama-3.3-70b-versatile")]
     monkeypatch.setattr(orchestrator, "STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(orchestrator, "LOG_DIR", tmp_path / "logs")
     monkeypatch.setattr(orchestrator, "ACPProcess", FakeACP)
@@ -44,8 +44,8 @@ def run_ask(monkeypatch, tmp_path, texts, on_run=lambda project: None):
     monkeypatch.setenv("ORCHESTRATOR_AUTO_APPROVE", "0")
     monkeypatch.setattr(orchestrator, "read_config", lambda: {"project_path": str(project), "agents": agents})
     args = argparse.Namespace(
-        task="Explain how the parser works", chat_mode="ask", execution_mode="interactive", project=str(project),
-        project_dir=str(project), auto_approve=False, confirm=False, resume=False, check=False, self_test=False,
+        task="Explain how the parser works", chat_mode=chat_mode, execution_mode="interactive", project=str(project),
+        project_dir=str(project), auto_approve=False, confirm=True, resume=False, check=False, self_test=False,
     )
     assert orchestrator.run(args) == 0
     return json.loads((tmp_path / "state" / "latest.json").read_text(encoding="utf-8"))
