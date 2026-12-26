@@ -38,10 +38,10 @@ def changed(before, root):
     return orchestrator.detect_workspace_changes(before, orchestrator.capture_workspace_state(root))
 
 
-@pytest.mark.parametrize("name", HIDING_PLACES)
+@pytest.mark.parametrize("name", [*HIDING_PLACES, "main.py"])
 def test_forged_write_is_found_everywhere(workspace, name):
     before = orchestrator.capture_workspace_state(workspace)
-    assert before["valid"] and set(HIDING_PLACES) <= set(before["content_hashes"])
+    assert before["valid"] and {*HIDING_PLACES, "main.py"} <= set(before["content_hashes"])
     assert changed(before, workspace)[0] is False
     forge(workspace / name)
     found, reason, uncertain = changed(before, workspace)

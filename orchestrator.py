@@ -569,6 +569,39 @@ def _hash_workspace_files(paths: Iterable[str], project: Path, state_rec: dict[s
     state_rec["scanned_files"] = len(listed)
 
 
+def _hash_tracked_files(project: Path) -> dict[str, str]:
+    """Contents of the files git tracks, because git itself misses an edit that keeps a file's size and times.
+
+    Beyond the scan limits this returns nothing and git's own comparison stands alone, so that a large repository
+    does not make every run uncertain.
+    """
+    listing = subprocess.run(
+        ["git", "-C", str(project), "ls-files", "-z"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, stdin=subprocess.DEVNULL,
+    )
+    if listing.returncode != 0:
+        raise OSError(f"git ls-files exited with {listing.returncode}")
+    names = set(filter(None, listing.stdout.split("\0")))
+    if len(names) > MAX_WORKSPACE_FILES:
+        return {}
+    paths, total_bytes = [], 0
+    for name in names:
+        path = str(project / name)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue  # git status reports the deletion
+        if stat.S_ISDIR(info.st_mode):
+            continue  # a submodule
+        paths.append(path)
+        total_bytes += info.st_size
+    if total_bytes > MAX_WORKSPACE_BYTES:
+        return {}
+    found: dict[str, Any] = {"scanned_bytes": 0, "content_hashes": {}}
+    _hash_workspace_files(paths, project, found)
+    return found["content_hashes"]
+
+
 def capture_workspace_metadata(project: Path) -> dict[str, Any]:
     """Like capture_workspace_state, but tells files apart by size and times instead of reading them.
 
@@ -674,7 +707,7 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
                 return state_rec
             state_rec["unstaged_hash"] = hashlib.sha256((p_diff.stdout or "").encode("utf-8")).hexdigest()
 
-            # git covers tracked files. Everything it does not track, ignored folders included, is hashed in full.
+            # Everything git does not track, ignored folders included, is hashed in full.
             def untracked_files() -> Iterator[str]:
                 for raw_line in state_rec["git_status"].splitlines():
                     line = raw_line.rstrip("\r\n")
@@ -694,6 +727,7 @@ def capture_workspace_state(project: Path) -> dict[str, Any]:
                         yield from _iter_workspace_files(item_path)
 
             _hash_workspace_files(untracked_files(), project, state_rec)
+            state_rec["content_hashes"].update(_hash_tracked_files(project))
 
         except Exception as exc:
             state_rec["valid"] = False
@@ -746,7 +780,7 @@ def detect_workspace_changes(
         if before.get("unstaged_hash") != after.get("unstaged_hash"):
             return True, "Git tracked diff content changed", False
 
-        # Check untracked & ignored content hashes
+        # Contents of tracked, untracked and ignored files
         b_hashes = before.get("content_hashes", {})
         a_hashes = after.get("content_hashes", {})
         if b_hashes != a_hashes:
@@ -760,7 +794,7 @@ def detect_workspace_changes(
                 changes.append(f"removed: {len(removed)} ({', '.join(sorted(removed)[:3])})")
             if modified:
                 changes.append(f"modified: {len(modified)} ({', '.join(sorted(modified)[:3])})")
-            return True, f"Untracked/ignored file content changed ({', '.join(changes)})", False
+            return True, f"File content changed ({', '.join(changes)})", False
 
         return False, "No Git workspace changes detected", False
 
