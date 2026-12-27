@@ -6449,6 +6449,7 @@ def run(args: argparse.Namespace) -> int:
         state["project_path"] = str(project)
         state["status"] = "running"
         state["resumed_at"] = now_iso()
+        state.pop("pending_approval", None)  # answered by resuming; a later pause sets its own
         state["active_task"] = task
         state["run_id"] = str(state.get("run_id") or datetime.now().strftime("%Y%m%d-%H%M%S"))
         save_state(state)

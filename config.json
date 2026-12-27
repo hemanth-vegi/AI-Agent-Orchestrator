@@ -373,7 +373,8 @@
       "scout": ["cline-gemini-flash", "cline-free-router"],
       "architect": ["cline-groq-llama3", "cline-nvidia-evaluation", "cline-gemini-flash", "copilot"],
       "editor": ["cline-cohere-direct", "cline-cloudflare-glm47-flash", "cline-gemini-flash", "copilot"],
-      "diagnosis": ["cline-nvidia-evaluation", "cline-groq-llama3"]
+      "diagnosis": ["cline-nvidia-evaluation", "cline-groq-llama3"],
+      "repair": ["cline-gemini-flash", "cline-cohere-direct", "cline-groq-llama3", "copilot", "cline-cloudflare-glm47-flash"]
     }
   },
   "relay_settings": {

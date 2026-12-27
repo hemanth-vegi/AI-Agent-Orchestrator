@@ -77,6 +77,7 @@ export type DerivedStatusKind =
   | "idle"
   | "running"
   | "approval_needed"
+  | "review_pending"
   | "stale_lock"
   | "stopped_by_safety_guard"
   | "stopped_by_user_denial"
@@ -461,6 +462,21 @@ export function classifyToolActionRisk(
 }
 
 /**
+ * True for a run that ended normally and only left staged files for the user to accept or revert.
+ * A run that stopped at an approval prompt has `pending_approval`; a crashed one still says "running".
+ */
+export function isStagedReviewPause(state: Record<string, unknown>): boolean {
+  return String(state.status ?? "").trim().toLowerCase() === "needs_user"
+    && !state.pending_approval
+    && stagedFilesOf(state).length > 0;
+}
+
+function stagedFilesOf(state: Record<string, unknown>): string[] {
+  const attempts = Array.isArray(state.attempts) ? (state.attempts as Array<Record<string, unknown> | null>) : [];
+  return attempts.flatMap((attempt) => (Array.isArray(attempt?.staged_files) ? attempt.staged_files.map(String) : []));
+}
+
+/**
  * Single source of truth for deriving BOTH the bottom-right VS Code status bar
  * item and the webview footer/diagnostic banner from `state/latest.json` and
  * the active in-process run flag.
@@ -471,6 +487,8 @@ export function deriveOrchestratorState(
     isBusy: boolean;
     isProcessAliveFn?: (pid: number) => boolean;
     nowMs?: number;
+    /** False when this window holds no staged files, for example after a reload. */
+    hasStagedChanges?: boolean;
   },
 ): DerivedOrchestratorState {
   const aliveFn = options.isProcessAliveFn ?? ((pid: number) => Number.isInteger(pid) && pid > 0);
@@ -601,7 +619,19 @@ export function deriveOrchestratorState(
     };
   }
 
-  if (rawStatus === "needs_user") {
+  const reviewPause = isStagedReviewPause(rawState);
+  if (reviewPause && options.hasStagedChanges !== false) {
+    return {
+      kind: "review_pending",
+      rawStatus,
+      statusBarText: "$(diff) Orchestrator: Review Changes",
+      footerText: "Changes ready for review",
+      tooltip: "The run has finished. Accept or revert the staged files in the chat.\nClick for actions.",
+      isStale: false,
+    };
+  }
+
+  if (rawStatus === "needs_user" && !reviewPause) {
     const pendingApproval = (rawState.pending_approval && typeof rawState.pending_approval === "object")
       ? (rawState.pending_approval as Record<string, unknown>)
       : undefined;
@@ -2038,6 +2068,49 @@ export class ChatRunGate {
       this.active = false;
     }
   }
+}
+
+/**
+ * Ends the review pause of the saved run once the user has decided on its staged files.
+ * Leaves every other state alone, such as a newer run or an open approval. Returns true when it was cleared.
+ */
+export async function clearStagedReviewState(statePath: string, reviewedFiles: Iterable<string>): Promise<boolean> {
+  let state: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse((await readFile(statePath, "utf8")).replace(/^\uFEFF/, ""));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+    state = parsed as Record<string, unknown>;
+  } catch {
+    return false;
+  }
+  const key = (file: string) => path.resolve(file).toLowerCase();
+  const reviewed = new Set([...reviewedFiles].map(key));
+  if (!isStagedReviewPause(state) || !stagedFilesOf(state).some((file) => reviewed.has(key(file)))) {
+    return false;
+  }
+  const now = new Date().toISOString();
+  const events = Array.isArray(state.events) ? [...state.events] : [];
+  const lastEventId = events.reduce((max: number, event: unknown) => {
+    const id = Number((event as Record<string, unknown> | null)?.event_id);
+    return Number.isFinite(id) ? Math.max(max, id) : max;
+  }, 0);
+  const event = {
+    event_id: lastEventId + 1,
+    event_type: "review_resolved",
+    run_id: state.run_id,
+    timestamp: now,
+    current_status: "idle",
+    sanitized_reason: "The user accepted or reverted all staged files.",
+  };
+  await writeAtomicJson(statePath, {
+    ...state,
+    previous_status: state.status,
+    status: "idle",
+    reviewed_at: now,
+    events: [...events, event],
+    latest_event: event,
+  });
+  return true;
 }
 
 export async function resetOrchestratorRunState(

@@ -10,6 +10,7 @@ import {
   type ChangedFile,
   ChatRunGate,
   classifyToolActionRisk,
+  clearStagedReviewState,
   collapseDuplicateProseLines,
   type DerivedOrchestratorState,
   deriveOrchestratorState,
@@ -278,6 +279,9 @@ function isWebviewMessage(value: unknown): value is WebviewMessage {
 class OrchestratorChatView implements vscode.WebviewViewProvider {
   public readonly pendingChanges = new PendingChangesManager();
   public onRunStateChange?: () => void;
+  /** Called with the files the user decided on, once none is waiting any more. */
+  public onReviewResolved?: (files: string[]) => void;
+  private readonly reviewedFiles = new Set<string>();
   public getBeforeContent(filePath: string): string {
     const resolved = path.resolve(filePath);
     const snap = this.pendingChanges.getSnapshot(resolved);
@@ -1298,6 +1302,15 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
       if (message.filesChanged) message.filesChanged = update(message.filesChanged);
     }
     this.post({ type: "fileReview", path: filePath, review, undoable });
+    this.reviewedFiles.add(filePath);
+  }
+
+  /** A run in progress owns the saved state, so nothing is reported while one is active. */
+  private reportReviewResolved(): void {
+    if (this.busy || this.reviewedFiles.size === 0 || this.pendingChanges.hasStagedChanges()) return;
+    const files = [...this.reviewedFiles];
+    this.reviewedFiles.clear();
+    this.onReviewResolved?.(files);
   }
 
   private postDiffReview(): void {
@@ -1332,6 +1345,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
     this.setFileReview(filePath, "accepted", this.pendingChanges.canUndo(filePath));
     this.postDiffReview();
     this.setStatus(`Accepted ${path.basename(filePath)}.`);
+    this.reportReviewResolved();
     await this.saveActiveSession();
   }
 
@@ -1363,6 +1377,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
     this.setFileReview(filePath, "reverted");
     this.postDiffReview();
     this.setStatus(`Reverted ${name}.`);
+    this.reportReviewResolved();
     await this.saveActiveSession();
   }
 
@@ -1999,6 +2014,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
         action: "accepted",
         count: result.committedCount,
       });
+      this.reportReviewResolved();
       await this.saveActiveSession();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2018,6 +2034,7 @@ class OrchestratorChatView implements vscode.WebviewViewProvider {
       action: "rejected",
       count: result.discardedCount,
     });
+    this.reportReviewResolved();
   }
 
   private setStatus(text: string): void {
@@ -2075,6 +2092,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const derived = deriveOrchestratorState(rawState, {
         isBusy: provider.isBusy(),
         isProcessAliveFn: isProcessAlive,
+        hasStagedChanges: provider.pendingChanges.hasStagedChanges(),
       });
       statusBarItem.text = derived.statusBarText;
       statusBarItem.backgroundColor = derived.statusBarBg === "error"
@@ -2093,6 +2111,9 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const statusTimer = setInterval(updateStatusBar, 1500);
   provider.onRunStateChange = () => updateStatusBar();
+  provider.onReviewResolved = (files) => {
+    void clearStagedReviewState(getStatePath(), files).catch(() => false).then(updateStatusBar);
+  };
   updateStatusBar();
 
   const showTimelineCmd = vscode.commands.registerCommand("orchestratorChat.showTimeline", async () => {

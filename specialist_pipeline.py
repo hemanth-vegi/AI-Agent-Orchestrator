@@ -36,6 +36,8 @@ DEFAULT_ROLES: Dict[str, List[str]] = {
     "architect": ["cline-groq-llama3", "cline-nvidia-evaluation", "cline-gemini-flash", "copilot"],
     "editor": ["cline-cohere-direct", "cline-cloudflare-glm47-flash", "cline-gemini-flash", "copilot"],
     "diagnosis": ["cline-nvidia-evaluation", "cline-groq-llama3"],
+    # Repairs only. The agent that wrote the failing file always comes last.
+    "repair": ["cline-gemini-flash", "cline-cohere-direct", "cline-groq-llama3", "copilot", "cline-cloudflare-glm47-flash"],
 }
 # Code has about three characters per token. The project's usual estimate of four would let a brief grow too large.
 CHARS_PER_TOKEN = 3
@@ -203,7 +205,9 @@ class PlanItem:
     content: Optional[str] = None  # staged for review
     draft: Optional[str] = None  # applied, but it did not pass the syntax check
     problem: str = ""
-    editor: str = ""
+    editor: str = ""  # who first wrote it, for display
+    repairer: str = ""
+    author: str = ""  # the agent whose answer is in ``content`` or ``draft``
     failed: set = field(default_factory=set)  # agents that gave no usable answer for this file
     repaired: bool = False
 
@@ -449,21 +453,111 @@ def is_test_file(name: str) -> bool:
     return bool(re.match(r"test_.*\.py$|.*_test\.py$|.*\.(?:test|spec)\.[cm]?[jt]sx?$", base))
 
 
+# The place of a traceback line, unless it is outside the project: an absolute path, or one that starts with "..".
+_PROJECT_FRAME = r"""(?:\s*File ")?((?![A-Za-z]:[\\/]|/|<|\.\.[\\/])[^\s:"]+\.\w+)(?::\d+:|", line \d+)"""
+
+
 def failure_origins(output: str) -> List[Tuple[str, str]]:
     """For each failure in pytest or unittest output: the last project file in its traceback, and the error type.
 
-    Files outside the project have absolute paths there, because the test run makes its own paths relative.
+    Files outside the project do not count.
     """
-    parts = re.split(r"(?m)^(?:_{3,} .+ _{3,}|(?:FAIL|ERROR): .+)$", output)[1:] or [output]
     found = []
-    for part in parts:
-        part = re.split(r"(?m)^=+ (?:short test summary|warnings summary)", part)[0]
-        frames = re.findall(r'(?m)^(?:\s*File ")?((?![A-Za-z]:[\\/]|/|<)[^\s:"]+\.\w+)(?::\d+:|", line \d+)', part)
+    for _, part in _failure_parts(output):
+        frames = re.findall(rf"(?m)^{_PROJECT_FRAME}", part)
         errors = re.findall(r"(?m)^(?:E\s+)?((?:\w+\.)*\w*(?:Error|Exception|Exit|Interrupt))\b", part)
         if frames:
             name = frames[-1].replace("\\", "/")
             # A plain `assert` in pytest shows only its own text.
             found.append((name[2:] if name.startswith("./") else name, errors[-1] if errors else "AssertionError"))
+    return found
+
+
+def _failure_parts(output: str) -> List[Tuple[str, str]]:
+    """Title and text of each failure in pytest or unittest output, without the summary at the end."""
+    pieces = re.split(r"(?m)^(?:_{3,} (.+?) _{3,}|((?:FAIL|ERROR): .+))$", output)
+    parts = [(pieces[i] or pieces[i + 1], pieces[i + 2]) for i in range(1, len(pieces), 3)] or [("", output)]
+    return [(title, re.split(r"(?m)^=+ (?:short test summary|warnings summary)", text)[0]) for title, text in parts]
+
+
+_ERROR_LINE = r"(?:\w+\.)*\w*(?:Error|Exception|Exit|Interrupt)\b"
+
+
+def failure_report(output: str, room: int = 2400) -> str:
+    """Only what explains each failure: the project's own lines in the traceback, and the error."""
+    parts = _failure_parts(output)
+    blocks = []
+    for title, text in parts:
+        lines, errors, follow = [], [], 0
+        for line in text.splitlines():
+            line = line.rstrip()[:200]
+            if re.match(_PROJECT_FRAME, line):
+                follow = 3  # the statement at that place, which may take more than one line
+                lines.append(line.strip())
+            elif re.match(r"E\s", line) or re.match(_ERROR_LINE, line):
+                follow = 0
+                errors.append(line)
+            elif line.startswith(">"):
+                lines.append(line)
+            elif follow and re.match(r"\s+\S", line) and not re.match(r'\s*(?:[\^~]+$|File ")', line):
+                follow -= 1
+                lines.append(line)
+            else:
+                follow = 0
+        if not errors:
+            continue
+        # The first error lines hold the message. The rest is often a long diff.
+        share = max(200, room // len(parts) - len(title) - 8)
+        end = "\n".join(dict.fromkeys(errors[:8]))[:share]
+        start = "\n".join(lines)
+        left = share - len(end) - 1
+        blocks.append("\n".join(filter(None, [f"[{title}]" if title else "", start[-left:] if left > 0 else "", end])))
+    return "\n\n".join(blocks)[:room] or output.strip()[-room:]
+
+
+def contract(name: str, text: str, used_in: str = "", room: int = 1500) -> str:
+    """Signature and return values of each public Python function, or only of those that ``used_in`` mentions."""
+    if not name.endswith(".py"):
+        return ""
+    try:
+        tree = ast.parse(text.lstrip("\ufeff"))
+    except (SyntaxError, ValueError):
+        return ""
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    found = [("", n) for n in tree.body if isinstance(n, functions)]
+    found += [(f"{c.name}.", n) for c in tree.body if isinstance(c, ast.ClassDef) for n in c.body if isinstance(n, functions)]
+    blocks = []
+    for owner, node in found:
+        if node.name.startswith("_") and node.name != "__init__":
+            continue
+        word = owner[:-1] if node.name == "__init__" else node.name
+        if used_in and not re.search(rf"\b{re.escape(word)}\b", used_in):
+            continue
+        returns = f" -> {ast.unparse(node.returns)}" if node.returns else ""
+        lines = [f"{owner}{node.name}({ast.unparse(node.args)}){returns}"]
+        inner = _own_nodes(node)
+        for item in inner:
+            if not isinstance(item, ast.Return) or item.value is None:
+                continue
+            value = item.value
+            if isinstance(value, ast.Name):  # show what was put into the variable that is returned
+                for step in inner:
+                    if isinstance(step, ast.Assign) and any(
+                        re.match(rf"{re.escape(value.id)}(?:\[|$)", ast.unparse(target)) for target in step.targets
+                    ):
+                        lines.append("  " + ast.unparse(step)[:500])
+            lines.append("  return " + ast.unparse(value)[:500])
+        blocks.append("\n".join(dict.fromkeys(lines)))
+    listing = "\n".join(blocks)
+    return f"--- {name} ---\n{listing[:room]}" if listing else ""
+
+
+def _own_nodes(function: ast.AST) -> List[ast.AST]:
+    """The function's statements and expressions in source order, without those of functions inside it."""
+    found: List[ast.AST] = []
+    for child in ast.iter_child_nodes(function):
+        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            found += [child, *_own_nodes(child)]
     return found
 
 
@@ -516,7 +610,10 @@ DIAGNOSIS_RULES = """Tests fail after an edit. Name the one edited file that has
 - Name the code only when it does not do what the request says. Never change correct code to satisfy a wrong test.
 - Never suggest removing, skipping or weakening a test.
 - If no edited file is at fault, use an empty string for "file"."""
-KEEP_TESTS = "Keep every test and what it checks. Correct only the setup and expected values that do not match the code."
+KEEP_TESTS = (
+    "Keep every test and what it checks. Correct only the setup, calls and expected values that do not match the code. "
+    "Take file names and paths from what the code returns instead of guessing them."
+)
 
 
 # ---------------------------------------------------------------- the run
@@ -755,7 +852,7 @@ class Pipeline:
         self.info["plan"] = [
             {"file": i.file, "action": i.action, "goal": self.hooks.redact(i.goal)[:1000], "verify_hint": i.verify_hint[:300],
              "status": "staged" if i.content is not None else "open", "editor": i.editor or None,
-             "problem": self.hooks.redact(i.problem)[:300] or None, "repaired": i.repaired}
+             "problem": self.hooks.redact(i.problem)[:300] or None, "repaired": i.repaired, "repaired_by": i.repairer or None}
             for i in self.items
         ]
         self.hooks.save()
@@ -828,16 +925,20 @@ class Pipeline:
                 step.finish("error", f"{self._who(agent)}: {item.problem}"[:200])
                 continue
             broken = syntax_problem(item.file, content, original or "")
-            item.editor = self._who(agent)
             if broken:
                 if item.content is None:
-                    item.draft = content
+                    item.draft, item.author = content, name
+                    item.editor = item.editor or self._who(agent)
                 item.problem = broken
                 attempt["syntax_error"] = self.hooks.redact(broken)[:400]
                 step.finish("warning", f"{self._who(agent)}: the result has a syntax error")
                 self._save_plan()
                 return False
-            item.content, item.draft, item.problem = content, None, ""
+            item.content, item.draft, item.problem, item.author = content, None, "", name
+            if phase == "repair" and item.editor:
+                item.repairer = self._who(agent)
+            else:
+                item.editor = self._who(agent)
             attempt["staged_files"], attempt["file_editing_verified"] = [self._path(item)], True
             self.hooks.stage(self._path(item), content)
             self._save_plan()
@@ -883,7 +984,12 @@ class Pipeline:
     # ---- phase 4
 
     def _repair_routes(self, item: PlanItem) -> List[Dict[str, Any]]:
-        """The Editor again, or Copilot first when the primary editor already failed on this file."""
+        """For a file with a mistake: another model than its author. For a missing one: the Editor again, or Copilot
+        first when the primary editor already failed on it."""
+        if item.author:
+            # The author stays as the last resort, for when no other free route can be used.
+            return sorted(self.routes("repair"), key=lambda a: (
+                str(a.get("name")) == item.author, str(a.get("name")) in item.failed))
         routes = self.routes("editor")
         if routes and str(routes[0].get("name")) in item.failed:
             routes.sort(key=lambda a: (self.hooks.identity(a)[0] != "github", str(a.get("name")) in item.failed))
@@ -930,6 +1036,18 @@ class Pipeline:
                 "seconds": round(result.seconds, 1),
             }
 
+    def _contracts(self, item: PlanItem) -> str:
+        """What the code under test takes and returns: for a test file, the functions it uses."""
+        if not is_test_file(item.file):
+            return contract(item.file, item.content or "")
+        text = item.content or ""
+        staged = {i.file: i.content for i in self.items if i.content is not None}
+        modules = {w for line in re.findall(r"(?m)^\s*(?:from|import)\s+(.+)$", text) for w in re.findall(r"\w+", line)}
+        names = [n for n in dict.fromkeys([*staged, *workspace_files(self.project)])
+                 if n.endswith(".py") and not is_test_file(n) and n.rsplit("/", 1)[-1][:-3] in modules]
+        found = (contract(n, staged.get(n) or read_text(self.project / n) or "", text) for n in names[:4])
+        return "\n".join(filter(None, found))[:3000]
+
     def _diagnose(self, result: project_tests.TestResult) -> Tuple[Optional[PlanItem], str]:
         """The one staged file to repair for these failures, and what to tell its editor."""
         done = {i.file.lower(): i for i in self.items if i.content is not None and not i.repaired}
@@ -937,9 +1055,12 @@ class Pipeline:
             return None, ""
         output = self.hooks.redact(result.output)
         origins = failure_origins(result.full_output or result.output)
+        report = failure_report(self.hooks.redact(result.full_output or result.output))
 
         def note(item: PlanItem, fix: str = "") -> str:
-            text = f"The project's tests fail with this change: {result.summary}\n{output[-1500:]}"
+            text = f"The project's tests fail with this change: {result.summary}\n{report}"
+            contracts = self._contracts(item)
+            text += f"\n\nSIGNATURES AND RETURN VALUES OF THE CODE NOW:\n{contracts}" if contracts else ""
             text += f"\n\nSUGGESTED FIX: {fix[:1000]}" if fix else ""
             return f"{text}\n\n{KEEP_TESTS}" if is_test_file(item.file) else text
 
@@ -955,7 +1076,7 @@ class Pipeline:
             {"role": "user", "content": (
                 f"REQUEST:\n{self.task[:4000]}\n\nEDITED FILES:\n" + "\n".join(f"- {i.file}" for i in done.values())
                 + f"\n\nFILE CONTENTS:\n{self._reference(None)}\n\nWHERE THE FAILURES HAPPEN:\n{where}"
-                + f"\n\nTEST OUTPUT:\n{output[-4000:]}")},
+                + f"\n\nTEST FAILURES:\n{report}\n\nEND OF THE TEST OUTPUT:\n{output[-1500:]}")},
         ]
         for agent in self.routes("diagnosis"):
             reply = self._call(agent, "diagnosis", messages, self.settings["architect_seconds"])
@@ -1008,7 +1129,7 @@ class Pipeline:
         lines = [f"Staged {len(done)} of {total} file{'s' if total != 1 else ''} for your review.", ""]
         lines += [
             f"- `{i.file}`: {'created' if i.action == 'create' else 'edited'} by {i.editor}"
-            + (", then repaired once" if i.repaired and not i.problem else "") for i in done
+            + (f", then repaired once by {i.repairer}" if i.repairer else "") for i in done
         ]
         open_items = [i for i in self.items if i.content is None]
         if open_items or self.dropped:

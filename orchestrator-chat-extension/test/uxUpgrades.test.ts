@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import {
   classifyToolActionRisk,
+  clearStagedReviewState,
   deriveOrchestratorState,
   formatDisplayFilePath,
   isPathOutsideWorkspace,
@@ -187,6 +188,73 @@ test("deriveOrchestratorState surfaces stale needs_user with diagnostic banner a
   assert.match(derived.footerText, /Stale approval/i);
   assert.ok(derived.banner);
   assert.equal(derived.banner?.canReset, true);
+});
+
+const reviewPause = {
+  run_id: "run-review",
+  status: "needs_user",
+  pid: 888888,
+  finished_at: "2026-12-27T10:54:50+05:30",
+  events: [{ event_id: 20 }],
+  attempts: [
+    { agent: "cline-groq-llama3", staged_files: [] },
+    { agent: "cline-cohere-direct", staged_files: [path.resolve("a.py"), path.resolve("b.py")] },
+  ],
+};
+const deadProcess = { isBusy: false, isProcessAliveFn: () => false };
+
+test("a finished review run is not stale, but a dead running or approval-waiting one is", () => {
+  for (const hasStagedChanges of [true, undefined]) {
+    const review = deriveOrchestratorState(reviewPause, { ...deadProcess, hasStagedChanges });
+    assert.equal(review.kind, "review_pending");
+    assert.equal(review.isStale, false);
+    assert.equal(review.banner, undefined);
+    assert.equal(review.footerText, "Changes ready for review");
+    assert.doesNotMatch(review.statusBarText + review.tooltip, /stale|reset/i);
+  }
+  // Staged files do not survive a reload, so there is nothing left to review.
+  const reloaded = deriveOrchestratorState(reviewPause, { ...deadProcess, hasStagedChanges: false });
+  assert.equal(reloaded.footerText, "Ready.");
+  assert.equal(reloaded.banner, undefined);
+
+  const crashed = deriveOrchestratorState({ ...reviewPause, status: "running" }, { ...deadProcess, hasStagedChanges: true });
+  assert.equal(crashed.kind, "stale_lock");
+  assert.equal(crashed.banner?.title, "Stale Run Lock Detected");
+
+  const orphaned = deriveOrchestratorState(
+    { ...reviewPause, pending_approval: { stage: "tool_action" } }, { ...deadProcess, hasStagedChanges: true });
+  assert.equal(orphaned.isStale, true);
+  assert.equal(orphaned.footerText, "Stale approval — reset state");
+});
+
+test("clearStagedReviewState ends only the review pause of the reviewed files", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "vega-review-"));
+  const file = path.join(dir, "latest.json");
+  const write = (state: unknown) => writeFileSync(file, `\uFEFF${JSON.stringify(state)}`);
+  try {
+    for (const other of [
+      { ...reviewPause, status: "running" },
+      { ...reviewPause, status: "completed" },
+      { ...reviewPause, pending_approval: { stage: "tool_action" } },
+    ]) {
+      write(other);
+      assert.equal(await clearStagedReviewState(file, [path.resolve("a.py")]), false);
+    }
+    write(reviewPause);
+    assert.equal(await clearStagedReviewState(file, [path.resolve("other.py")]), false);
+    assert.equal(await clearStagedReviewState(path.join(dir, "missing.json"), [path.resolve("a.py")]), false);
+
+    assert.equal(await clearStagedReviewState(file, [path.resolve("a.py")]), true);
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(saved.status, "idle");
+    assert.equal(saved.previous_status, "needs_user");
+    assert.equal(saved.latest_event.event_type, "review_resolved");
+    assert.equal(saved.latest_event.event_id, 21);
+    assert.equal(saved.attempts.length, 2);
+    assert.equal(deriveOrchestratorState(saved, deadProcess).footerText, "Ready.");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("deriveOrchestratorState reports idle Ready when completed", () => {

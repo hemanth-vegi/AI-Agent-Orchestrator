@@ -203,6 +203,19 @@ test("extension forwards live events, restores exact totals, and accepts or reve
     // This command switches the sidebar to the Explorer, which hides the chat.
     assert.ok(!executed.includes("workbench.files.action.refreshFilesExplorer"));
 
+    // The saved state of a review run is a normal pause until the last staged file is decided.
+    const statePath = path.join(backend, "state", "latest.json");
+    const savedStatus = () => JSON.parse(fs.readFileSync(statePath, "utf8")).status;
+    const saveReviewPause = () => {
+      fs.mkdirSync(path.dirname(statePath), { recursive: true });
+      fs.writeFileSync(statePath, JSON.stringify({
+        run_id: "r1", status: "needs_user", pid: 0, attempts: [{ agent: "cline-b", staged_files: [app, created] }],
+      }));
+    };
+    saveReviewPause();
+    await waitFor("the review status", () => last("orchestratorState")?.state.kind === "review_pending");
+    assert.equal(last("orchestratorState").state.banner, undefined);
+
     const reviewed = (filePath: string, review: string) => () =>
       last("fileReview")?.path === filePath && last("fileReview")?.review === review;
     send({ type: "acceptFile", path: app });
@@ -212,13 +225,24 @@ test("extension forwards live events, restores exact totals, and accepts or reve
     send({ type: "revertFile", path: app });
     await waitFor("app.py reverted", reviewed(app, "reverted"));
     assert.equal(fs.readFileSync(app, "utf8"), "x = 1\n");
+    assert.equal(savedStatus(), "needs_user");
 
     send({ type: "acceptFile", path: created });
     await waitFor("new.py accepted", reviewed(created, "accepted"));
+    await waitFor("the review to be closed", () => savedStatus() === "idle");
+    await waitFor("the ready status", () => last("orchestratorState")?.state.footerText === "Ready.");
     assert.equal(fs.readFileSync(created, "utf8"), "y = 1\n");
     send({ type: "revertFile", path: created });
     await waitFor("new.py reverted", reviewed(created, "reverted"));
     assert.deepEqual(trashed, [created]);
+
+    for (const [type, content] of [["REJECT_ALL", "x = 1\n"], ["ACCEPT_ALL", "x = 9\n"]]) {
+      saveReviewPause();
+      provider.pendingChanges.stageFile(app, "x = 9\n");
+      send({ type });
+      await waitFor(`the review to be closed by ${type}`, () => savedStatus() === "idle");
+      assert.equal(fs.readFileSync(app, "utf8"), content);
+    }
 
     // Totals survive leaving the chat and coming back.
     const sessionId = last("sessionsList").activeSessionId;

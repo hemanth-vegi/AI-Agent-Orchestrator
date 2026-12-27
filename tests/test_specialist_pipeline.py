@@ -376,8 +376,10 @@ def result(status, summary="1 failed", output=""):
 def test_failing_tests_get_one_targeted_repair(project, monkeypatch):
     models = Models(monkeypatch, groq=plan("a.py", "b.py"), nvidia='{"file": "b.py", "fix": "return 2"}',
                     cohere=[fenced("a = 1"), fenced("b = 1"), patch("b = 1", "b = 2")])
-    run = Run(project, tests=[result("failed", output="assert 1 == 2"), result("passed", "3 passed")])
-    assert models.providers == ["groq", "cohere", "cohere", "nvidia", "cohere"]
+    models.answers["groq"] = [models.answers["groq"], "no patch"]
+    run = Run(project, blocked={"copilot"}, tests=[result("failed", output="assert 1 == 2"), result("passed", "3 passed")])
+    # The other models are down, so the author itself is asked, last.
+    assert models.providers == ["groq", "cohere", "cohere", "nvidia", "gemini", "groq", "cloudflare", "cohere"]
     assert run.staged[-1] == ("b.py", "b = 2\n") and len(run.tested) == 2
     assert "return 2" in models.prompts[-1][1]["content"]
     assert run.outcome.status == "complete" and "Tests passed: 3 passed" in run.outcome.text
@@ -445,13 +447,112 @@ Traceback (most recent call last):
     self.fp = io.open(file, filemode)
 FileNotFoundError: [Errno 2] No such file or directory: 'logs.zip'
 """
+# What pytest prints when the test copy and Python are on the same drive.
+SHORT_OUTPUT = """\
+_____________________ TestArchiver.test_zip _____________________
+test_archiver.py:84: in test_zip
+    with zipfile.ZipFile(Path(result["archive_path"])) as zf:
+..\\..\\Python311\\Lib\\pathlib.py:493: in _parse_args
+    a = os.fspath(a)
+E   TypeError: expected str, bytes or os.PathLike object, not NoneType
+_____________________ TestArchiver.test_newest _____________________
+test_archiver.py:46: in test_newest
+    self.assertEqual(remaining, ['run-2.json'])
+E   AssertionError: Lists differ: ['run-0.json'] != ['run-2.json']
+=========================== short test summary info ===========================
+FAILED test_archiver.py::TestArchiver::test_zip - TypeError: ...
+2 failed, 2 passed in 0.73s
+"""
+ARCHIVER = """\
+def archive_old_logs(dir_path, keep=50, *, dry_run=True) -> dict:
+    def helper():
+        return "not this"
+    if keep < 0:
+        return None
+    result = {"kept": keep}
+    result["archive_path"] = "x.zip"
+    return result
+
+def unused(): return 1
+def _private(): return 2
+"""
 
 
 def test_failure_origins():
     assert sp.failure_origins(PYTEST_OUTPUT) == [
         ("test_archiver.py", "FileNotFoundError"), ("pkg/archiver.py", "KeyError"), ("test_archiver.py", "AssertionError")]
     assert sp.failure_origins(UNITTEST_OUTPUT) == [("test_archiver.py", "FileNotFoundError")]
+    assert sp.failure_origins(SHORT_OUTPUT) == [("test_archiver.py", "TypeError"), ("test_archiver.py", "AssertionError")]
     assert sp.failure_origins("no traceback") == []
+
+
+def test_failure_report_keeps_only_what_explains_each_failure():
+    report = sp.failure_report(SHORT_OUTPUT)
+    assert report.split("\n\n") == [
+        "[TestArchiver.test_zip]\ntest_archiver.py:84: in test_zip\n"
+        '    with zipfile.ZipFile(Path(result["archive_path"])) as zf:\n'
+        "E   TypeError: expected str, bytes or os.PathLike object, not NoneType",
+        "[TestArchiver.test_newest]\ntest_archiver.py:46: in test_newest\n"
+        "    self.assertEqual(remaining, ['run-2.json'])\n"
+        "E   AssertionError: Lists differ: ['run-0.json'] != ['run-2.json']",
+    ]
+    assert "zipfile.py" not in sp.failure_report(PYTEST_OUTPUT) + sp.failure_report(UNITTEST_OUTPUT)
+    assert "with zipfile.ZipFile(zip_path) as zf:" in sp.failure_report(UNITTEST_OUTPUT)
+    assert sp.failure_report("x" * 9000 + " the end").endswith("the end")
+    many = "".join(f"____ test_{n} ____\ntest_a.py:{n}: in test_{n}\n    check()\nE   AssertionError: {'y' * 900}\n" for n in range(9))
+    assert len(sp.failure_report(many)) <= 2400 and "[test_0]" in sp.failure_report(many)
+
+
+def test_contract_shows_signature_and_returned_values():
+    assert sp.contract("archiver.py", ARCHIVER, "import archive_old_logs") == (
+        "--- archiver.py ---\narchive_old_logs(dir_path, keep=50, *, dry_run=True) -> dict\n  return None\n"
+        "  result = {'kept': keep}\n  result['archive_path'] = 'x.zip'\n  return result")
+    assert "unused()" in sp.contract("archiver.py", ARCHIVER) and "_private" not in sp.contract("archiver.py", ARCHIVER)
+    assert sp.contract("a.js", "function f() {}") == "" == sp.contract("a.py", "def broken(:")
+
+
+def test_failed_test_file_goes_to_another_model_with_the_failures_and_the_contract(project, monkeypatch):
+    def write(messages):
+        return fenced("from archiver import archive_old_logs\nzip = 'old'") if "FILE: test_archiver.py" in (
+            messages[1]["content"]) else fenced(ARCHIVER)
+
+    models = Models(monkeypatch, groq=plan("archiver.py", "test_archiver.py"), cloudflare=write,
+                    nvidia='{"file": "test_archiver.py", "fix": "use archive_path"}', gemini=patch("'old'", "'new'"))
+    run = Run(project, "Create archiver.py and test_archiver.py",
+              tests=[result("failed", "2 failed", SHORT_OUTPUT), result("passed", "4 passed")])
+    # Cohere is down. Cloudflare wrote the file, so Gemini repairs it.
+    assert models.providers == ["groq", "cohere", "cloudflare", "cloudflare", "nvidia", "gemini"]
+    assert run.attempts("repair") == [("gemini", "complete")] and run.outcome.status == "complete"
+    prompt = models.prompts[-1][1]["content"]
+    assert sp.failure_report(SHORT_OUTPUT) in prompt and "use archive_path" in prompt
+    assert "archive_old_logs(dir_path, keep=50, *, dry_run=True) -> dict" in prompt
+    assert "result['archive_path'] = 'x.zip'" in prompt and "short test summary" not in prompt
+    assert "`test_archiver.py`: created by Cloudflare, then repaired once by Gemini" in run.outcome.text
+
+
+@pytest.mark.parametrize("author, blocked, first", [
+    ("cline-cloudflare-glm47-flash", set(), "gemini"), ("cline-gemini-flash", set(), "cohere"),
+    ("cline-cloudflare-glm47-flash", {"cline-gemini-flash", "cline-cohere-direct"}, "groq"),
+])
+def test_repair_routes_put_the_author_last_and_obey_the_cost_policy(project, monkeypatch, author, blocked, first):
+    models = Models(monkeypatch, gemini=fenced("x = 2"), cohere=fenced("x = 2"), groq=fenced("x = 2"))
+    monkeypatch.setattr(sp.Pipeline, "run", lambda self: None)
+    pipeline = Run(project, blocked=blocked, roles={"repair": [*sp.DEFAULT_ROLES["repair"], "cline-ollama-vega"]}).pipeline
+    item = sp.PlanItem("a.py", "create", "x", author=author, draft="x = (")
+    routes = [a["name"] for a in pipeline._repair_routes(item)]
+    assert routes[-1] == author and "cline-ollama-vega" not in routes
+    assert pipeline._repair(item, "broken") and models.providers == [first]
+    assert not pipeline._repair(item, "again")  # one repair for each file
+
+
+def test_failing_tests_leave_a_normal_review_pause(project, monkeypatch, capsys, no_cascade):
+    """The chat tells this state from a crashed run by these fields."""
+    Models(monkeypatch, groq=plan("a.py", "b.py"), cohere=[fenced("a = 1"), fenced("b = 1")])
+    monkeypatch.setattr(sp.Pipeline, "_run_tests", lambda self: setattr(self, "test_result", result("failed")))
+    code, state, _, out = orchestrate(monkeypatch, capsys, project, "Create a.py and b.py")
+    assert code == 2 and state["status"] == "needs_user" and state["finished_at"], out
+    assert not state.get("pending_approval") and not state.get("active_agent")
+    assert [Path(f).name for a in state["attempts"] for f in a.get("staged_files") or []] == ["a.py", "b.py"]
 
 
 def archiver_editor(messages):
