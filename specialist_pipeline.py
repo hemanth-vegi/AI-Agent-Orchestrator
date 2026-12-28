@@ -741,6 +741,7 @@ class Pipeline:
         self._env: Optional[Dict[str, str]] = None
         self._lock = threading.RLock()
         self._tls = threading.local()
+        self._next_attempt_number = len(state.get("attempts") or [])
 
     # ---- routes
 
@@ -763,8 +764,9 @@ class Pipeline:
         with self._lock:
             if self.stopped or provider in self.unavailable or self._seconds_left() < 5:
                 return None
+            self._next_attempt_number = max(self._next_attempt_number, len(self.state["attempts"])) + 1
             attempt: Dict[str, Any] = {
-                "attempt_number": len(self.state["attempts"]) + 1, "agent": name, "label": label, "provider": provider,
+                "attempt_number": self._next_attempt_number, "agent": name, "label": label, "provider": provider,
                 "model_id": model, "phase": phase, "file": file or None, "started_at": self.hooks.now(), "response": "",
             }
             why = self.hooks.blocked(agent) or self._too_large(provider, messages)
@@ -800,7 +802,6 @@ class Pipeline:
         inp, out, total = used or (*guess, sum(guess))
         with self._lock:
             attempt.update(
-                attempt_number=len(self.state["attempts"]) + 1,
                 outcome="failed" if reply.error_category else "complete",
                 model_id=reply.model or model,
                 response=self.hooks.redact(reply.text)[:4000],

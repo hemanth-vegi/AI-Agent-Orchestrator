@@ -246,3 +246,60 @@ def test_acp_bridge_supports_batch_read_files_in_single_turn(sample_repo: Path, 
     assert "ERROR:" in seen_prompts[1]
     assert "super-secret-value" not in seen_prompts[1]
     assert "Done inspecting" in out
+
+
+def test_cjs_object_exports_extracts_keys_only():
+    js = "module.exports = { foo: internalFoo, bar, baz: helperFn };\n"
+    sig = repo_context.extract_file_signatures("mod.js", js)
+    assert "module.exports = {foo, bar, baz}" in sig
+    assert "internalFoo" not in sig
+    assert "helperFn" not in sig
+
+
+def test_large_invalid_utf8_file_is_rejected_consistently(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(repo_context, "MAX_READ_BYTES", 64)
+    bad = tmp_path / "big_bad.txt"
+    bad.write_bytes(b"a" * 30 + b"\xff\xfe" + b"b" * 80)
+    res = repo_context.read_files(tmp_path, ["big_bad.txt"])
+    assert len(res) == 1 and not res[0].ok
+    assert "UTF-8" in res[0].error
+
+
+def test_preload_oversized_first_file_does_not_starve_smaller_file(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(bridge, "PRELOAD_CHARS", 200)
+    monkeypatch.setattr(bridge.ACPBridgeServer, "send_json", lambda *_a: None)
+    (tmp_path / "big.py").write_text("x = 1\n" * 100, encoding="utf-8")
+    (tmp_path / "small.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+    seen_initial: list[str] = []
+
+    def fake_call(_provider, _model, messages, *_a, **_k):
+        seen_initial.append(messages[1]["content"])
+        return bridge.ProviderCallResult(text="Done.\nORCHESTRATOR_STATUS: COMPLETE")
+
+    monkeypatch.setattr(bridge, "call_provider_messages", fake_call)
+    server = bridge.ACPBridgeServer("gemini", "m", auto_approve=True, read_only=False)
+    server.cwd = tmp_path
+    server.handle_prompt("Update big.py and small.py")
+    assert seen_initial
+    assert "def ok():" in seen_initial[0]
+    assert "big.py" not in seen_initial[0] or "[TOOL: read_file 'big.py']" not in seen_initial[0]
+
+
+def test_space_separated_read_files_marker_reads_all_files(sample_repo: Path, monkeypatch):
+    monkeypatch.setattr(bridge.ACPBridgeServer, "send_json", lambda *_a: None)
+    seen_prompts: list[str] = []
+
+    def fake_call(_provider, _model, messages, *_a, **_k):
+        if len(seen_prompts) == 0:
+            seen_prompts.append(messages[-1]["content"])
+            return bridge.ProviderCallResult(text="@@READ_FILES: archiver.py utils.ts@@")
+        seen_prompts.append(messages[-1]["content"])
+        return bridge.ProviderCallResult(text="Done.\nORCHESTRATOR_STATUS: COMPLETE")
+
+    monkeypatch.setattr(bridge, "call_provider_messages", fake_call)
+    server = bridge.ACPBridgeServer("gemini", "m", auto_approve=True, read_only=True)
+    server.cwd = sample_repo
+    server.handle_prompt("Inspect archiver.py and utils.ts")
+    assert len(seen_prompts) == 2
+    assert "def archive_old_logs" in seen_prompts[1]
+    assert "export async function formatReport" in seen_prompts[1]

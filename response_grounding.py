@@ -117,7 +117,10 @@ def _lookup_original(
             if project is not None:
                 try:
                     rel = resolved.relative_to(project.resolve(strict=False)).as_posix().lower()
-                    if str(k).replace("\\", "/").lstrip("./").lower() == rel:
+                    k_rel = str(k).replace("\\", "/")
+                    while k_rel.startswith("./"):
+                        k_rel = k_rel[2:]
+                    if k_rel.lower() == rel:
                         return True, v
                 except ValueError:
                     pass
@@ -412,27 +415,42 @@ def _extract_files_from_span(span: str) -> List[str]:
     return found
 
 
+_CLAUSE_SPLIT_RE = re.compile(
+    r"""(?i);\s*|(?<=[a-z0-9`"'\]\)])\.\s+(?=[A-Z])"""
+    r"""|,\s+(?:while|whereas|but|however|though|although)\b"""
+    r"""|,\s+and\s+(?=(?:[`"']?[\w./\\-]+[`"']?\s+(?:was|were|has|have|is|are|remained|stays?)\b|I\s+|we\s+|you\s+|please\s+|next:|no\s+|neither\s+|nothing\b))"""
+)
+
+
+def _split_clauses(line: str) -> List[str]:
+    parts = [p.strip() for p in _CLAUSE_SPLIT_RE.split(line) if p and p.strip()]
+    return parts or [line]
+
+
 def _extract_claimed_files_in_line(line: str) -> List[str]:
-    if _NEGATED_EDIT_RE.search(line):
-        return []
     claimed: List[str] = []
-    for m in _ACTIVE_EDIT_CLAIM_RE.finditer(line):
-        for f in _extract_files_from_span(m.group("list")):
-            if f not in claimed:
-                claimed.append(f)
-    for m in _PASSIVE_EDIT_CLAIM_RE.finditer(line):
-        tok = m.group(1)
-        if _looks_like_source_file(tok):
-            cleaned = _normalize_file_ref(tok)
-            if cleaned not in claimed:
-                claimed.append(cleaned)
-    m_bullet = _BULLET_EDIT_CLAIM_RE.match(line)
-    if m_bullet:
-        tok = m_bullet.group(1)
-        if _looks_like_source_file(tok):
-            cleaned = _normalize_file_ref(tok)
-            if cleaned not in claimed:
-                claimed.append(cleaned)
+    clauses = _split_clauses(line)
+    for idx, clause in enumerate(clauses):
+        if _NEGATED_EDIT_RE.search(clause):
+            continue
+        for m in _ACTIVE_EDIT_CLAIM_RE.finditer(clause):
+            for f in _extract_files_from_span(m.group("list")):
+                if f not in claimed:
+                    claimed.append(f)
+        for m in _PASSIVE_EDIT_CLAIM_RE.finditer(clause):
+            tok = m.group(1)
+            if _looks_like_source_file(tok):
+                cleaned = _normalize_file_ref(tok)
+                if cleaned not in claimed:
+                    claimed.append(cleaned)
+        if idx == 0:
+            m_bullet = _BULLET_EDIT_CLAIM_RE.match(clause)
+            if m_bullet:
+                tok = m_bullet.group(1)
+                if _looks_like_source_file(tok):
+                    cleaned = _normalize_file_ref(tok)
+                    if cleaned not in claimed:
+                        claimed.append(cleaned)
     return claimed
 
 
@@ -507,18 +525,20 @@ def reconcile_response(text: str, telemetry: RunTelemetry) -> GroundingReport:
             if line_phantoms and NOT_MODIFIED_TAG.lower() not in line.lower():
                 annotations.append(NOT_MODIFIED_TAG)
 
-            # 2. Check fake command/test execution claims
-            if not _NEGATED_CMD_RE.search(line) and not _SUGGESTION_CMD_RE.search(line):
-                test_match = _TEST_RUN_CLAIM_RE.search(line)
-                tool_match = _TOOL_CMD_CLAIM_RE.search(line)
+            # 2. Check fake command/test execution claims (evaluated per clause so suggestions/negations in another clause don't mask claims)
+            for clause in _split_clauses(line):
+                if _NEGATED_CMD_RE.search(clause) or _SUGGESTION_CMD_RE.search(clause):
+                    continue
+                test_match = _TEST_RUN_CLAIM_RE.search(clause)
+                tool_match = _TOOL_CMD_CLAIM_RE.search(clause)
                 if test_match:
                     claims_pass = bool(re.search(r"(?i)\b(?:passed|pass|succeeded|passing|green|exited\s+with\s+(?:code\s+)?0)\b", test_match.group(0)))
                     if not real_test_ran:
                         unverified_claims.append(test_match.group(0).strip())
                         annotations.append(UNVERIFIED_CMD_TAG)
-                    elif claims_pass and verifier_status == "failed":
+                    elif claims_pass and verifier_status in {"failed", "already_failing", "timeout"}:
                         unverified_claims.append(test_match.group(0).strip())
-                        annotations.append("[Unverified: actual verifier status is failed]")
+                        annotations.append(f"[Unverified: actual verifier status is {verifier_status}]")
                 elif tool_match:
                     claimed_tool = (tool_match.group("tool1") or tool_match.group("tool2") or "").strip()
                     if claimed_tool and not _command_matches_tool(executed_cmds, verifier_cmd, claimed_tool):

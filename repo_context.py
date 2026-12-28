@@ -188,7 +188,23 @@ def _read_one_unlocked(
                     ok=False,
                     error=f"Not a text file (binary): {rel_posix}",
                 )
-            text = raw_bytes.decode("utf-8", errors="replace")
+            # Trim up to 3 trailing bytes if the 2 MB cutoff split a multi-byte UTF-8 sequence.
+            text = None
+            for trim in range(4):
+                slice_bytes = raw_bytes if trim == 0 else raw_bytes[:-trim]
+                try:
+                    text = slice_bytes.decode("utf-8")
+                    break
+                except UnicodeDecodeError:
+                    continue
+            if text is None:
+                return FileReadResult(
+                    requested=raw_path,
+                    relative_path=rel_posix,
+                    resolved_path=resolved,
+                    ok=False,
+                    error=f"Not a valid UTF-8 text file: {rel_posix}",
+                )
             return FileReadResult(
                 requested=raw_path,
                 relative_path=rel_posix,
@@ -525,7 +541,7 @@ def _extract_python_signatures(rel_path: str, content: str, *, max_chars: int = 
 # Lightweight JS/TS signature patterns (zero-dependency)
 _JS_EXPORT_FN_RE = re.compile(
     r"(?m)^[ \t]*export[ \t]+(?:default[ \t]+)?(?:async[ \t]+)?function[ \t]+([A-Za-z_$][\w$]*)[ \t]*"
-    r"(<[^>\n]*>)?[ \t]*(\([^)\n]{0,200}\))(?:[ \t]*:[ \t*]*([^{\n=;]{1,80}))?"
+    r"(<[^>\n]*>)?[ \t]*(\([^)\n]{0,200}\))(?:[ \t]*:[ \t]*([^{\n=;]{1,80}))?"
 )
 _JS_EXPORT_ARROW_RE = re.compile(
     r"(?m)^[ \t]*export[ \t]+(?:const|let|var)[ \t]+([A-Za-z_$][\w$]*)[ \t]*=[ \t]*(?:async[ \t]+)?"
@@ -576,9 +592,18 @@ def _extract_js_ts_signatures(rel_path: str, content: str, *, max_chars: int = 1
         found.append((m.start(), f"exports.{m.group(1)}{params}"))
 
     for m in _JS_CJS_OBJ_RE.finditer(text):
-        names = re.findall(r"\b([A-Za-z_$][\w$]*)\b(?=\s*(?:[,:]|$))", m.group(1))
+        body_clean = re.sub(r"//[^\n]*|/\*.*?\*/", "", m.group(1), flags=re.DOTALL)
+        names: List[str] = []
+        for entry in body_clean.split(","):
+            item = entry.strip()
+            if not item:
+                continue
+            key_part = item.split(":", 1)[0].strip()
+            km = re.fullmatch(r"([A-Za-z_$][\w$]*)", key_part)
+            if km and km.group(1) not in names:
+                names.append(km.group(1))
         if names:
-            found.append((m.start(), f"module.exports = {{{', '.join(dict.fromkeys(names[:16]))}}}"))
+            found.append((m.start(), f"module.exports = {{{', '.join(names[:16])}}}"))
 
     if not found:
         for m in _JS_TOP_CLASS_RE.finditer(text):

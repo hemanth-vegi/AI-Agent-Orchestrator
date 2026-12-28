@@ -3424,16 +3424,20 @@ class ACPBridgeServer:
                 batch_pre = repo_context.read_files(
                     self.cwd,
                     preload_candidates,
-                    per_file_chars=PRELOAD_CHARS,
-                    total_chars=PRELOAD_CHARS,
+                    per_file_chars=PRELOAD_CHARS + 1,
+                    total_chars=(PRELOAD_CHARS + 1) * len(preload_candidates),
                     staged=self.staged,
                     explicit_destination=self.explicit_destination,
                 )
+                room = PRELOAD_CHARS
                 for item in batch_pre:
                     if not item.ok or item.resolved_path is None or item.truncated:
                         continue
+                    if len(item.content) > room:
+                        continue
                     if item.resolved_path in seen_files:
                         continue
+                    room -= len(item.content)
                     seen_files.add(item.resolved_path)
                     messages[1]["content"] += "\n\n" + show_file(item.resolved_path, item.requested)
             if shown:
@@ -3753,10 +3757,21 @@ class ACPBridgeServer:
             had_inspection_tool = False
             markers = provider_streaming.INSPECT_MARKER_RE.findall(raw_resp)
             parsed_tools = extract_tool_requests(raw_resp)
+
+            def _split_read_files(raw_target: str) -> List[str]:
+                cleaned = raw_target.strip()
+                if not cleaned:
+                    return []
+                if re.search(r"[,;\n]", cleaned):
+                    return [p.strip() for p in re.split(r"[,;\n]+", cleaned) if p.strip()]
+                if " " in cleaned and not (self.cwd / cleaned).exists():
+                    return [p.strip() for p in cleaned.split() if p.strip()]
+                return [cleaned]
+
             wants_read: List[str] = []
             for kind, raw_target in markers:
                 if kind == "READ_FILES":
-                    wants_read.extend(p.strip() for p in re.split(r"[,;\s]+", raw_target) if p.strip())
+                    wants_read.extend(_split_read_files(raw_target))
                 else:
                     wants_read.append(raw_target.strip())
             for t in parsed_tools:
@@ -3775,7 +3790,7 @@ class ACPBridgeServer:
                 if kind == "READ":
                     batch_read_names.append(raw_target.strip())
                 elif kind == "READ_FILES":
-                    batch_read_names.extend(p.strip() for p in re.split(r"[,;\n]+", raw_target) if p.strip())
+                    batch_read_names.extend(_split_read_files(raw_target))
 
             for tr in parsed_tools:
                 tname = tr.get("tool", "")
@@ -3791,7 +3806,7 @@ class ACPBridgeServer:
                     self.cwd,
                     batch_read_names,
                     per_file_chars=READ_CHARS_PER_STEP,
-                    total_chars=max(batch_budget, READ_CHARS_PER_STEP),
+                    total_chars=batch_budget,
                     staged=self.staged,
                     explicit_destination=self.explicit_destination,
                 )

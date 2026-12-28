@@ -857,3 +857,26 @@ def test_syntax_repaired_file_still_gets_one_test_failure_repair(project, monkey
     assert "Tests passed: 1 passed" in run.outcome.text
 
 
+def test_parallel_wave_assigns_unique_attempt_numbers(project, monkeypatch):
+    import time
+
+    plan_json = json.dumps([
+        {"file": "archiver.py", "action": "create", "goal": "Create format_summary", "depends_on": []},
+        {"file": "cli.py", "action": "create", "goal": "Create cli", "depends_on": ["archiver.py"]},
+        {"file": "test_archiver.py", "action": "create", "goal": "Create test", "depends_on": ["archiver.py"]},
+    ])
+
+    def slow_editor(messages):
+        user = messages[1]["content"]
+        if "FILE: archiver.py" in user:
+            return fenced("def format_summary(x=1):\n    return {'ok': True}")
+        time.sleep(0.05)
+        return fenced("x = 1\n")
+
+    Models(monkeypatch, groq=plan_json, cohere=slow_editor)
+    run = Run(project, "Create archiver.py, cli.py, and test_archiver.py", blocked={"copilot"}, max_parallel_editors=2)
+    assert run.outcome.status == "complete"
+    nums = [a["attempt_number"] for a in run.state["attempts"]]
+    assert len(nums) == len(set(nums)), f"duplicate attempt numbers: {nums}"
+
+

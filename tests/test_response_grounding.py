@@ -169,3 +169,68 @@ def test_grounding_ignores_fenced_code_blocks(tmp_path: Path):
     assert report.text == prose
     assert not report.phantom_files
     assert not report.unverified_command_claims
+
+
+def test_grounding_flags_pass_claims_on_timeout_and_already_failing(tmp_path: Path):
+    for status in ("timeout", "already_failing"):
+        telemetry = rg.RunTelemetry(
+            real_modified_files=[str(tmp_path / "archiver.py")],
+            executed_commands=["pytest"],
+            verifier_results={"status": status, "command": "pytest"},
+            edit_mode=True,
+            project=tmp_path,
+        )
+        report = rg.reconcile_response("All tests passed!", telemetry)
+        assert report.modified is True
+        assert f"actual verifier status is {status}" in report.text
+
+
+def test_grounding_mixed_clause_negation_and_suggestion_do_not_hide_claims(tmp_path: Path):
+    prose = (
+        "I updated `app.py`, while `config.py` was left unchanged.\n"
+        "I ran pytest and all 5 tests passed; you can run ruff to check style.\n"
+    )
+    telemetry = rg.RunTelemetry(
+        real_modified_files=[],
+        executed_commands=[],
+        verifier_results=None,
+        edit_mode=True,
+        project=tmp_path,
+    )
+    report = rg.reconcile_response(prose, telemetry)
+    assert "app.py" in report.phantom_files
+    assert "config.py" not in report.phantom_files
+    assert report.unverified_command_claims
+    lines = report.text.splitlines()
+    assert rg.NOT_MODIFIED_TAG in lines[0]
+    assert rg.UNVERIFIED_CMD_TAG in lines[1]
+
+
+def test_lookup_original_preserves_dotfiles(tmp_path: Path):
+    dotfile = tmp_path / ".gitignore"
+    dotfile.write_text("*.pyc\n", encoding="utf-8")
+    assert rg.is_noop_staged_file(
+        ".gitignore",
+        "*.pyc\r\n",
+        project=tmp_path,
+        originals={".gitignore": "*.pyc\n"},
+    ) is True
+    assert rg.is_noop_staged_file(
+        ".gitignore",
+        "*.pyc\n.env\n",
+        project=tmp_path,
+        originals={".gitignore": "*.pyc\n"},
+    ) is False
+
+
+def test_emit_stage_file_resolves_relative_path_against_project(tmp_path: Path, monkeypatch, capsys):
+    f = tmp_path / "rel.py"
+    f.write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(orchestrator, "UI_MODE", True)
+
+    orchestrator._emit_stage_file("rel.py", "x = 1", project=tmp_path)
+    assert capsys.readouterr().out == ""
+
+    orchestrator._emit_stage_file("rel.py", "x = 2\n", project=tmp_path)
+    out = capsys.readouterr().out
+    assert '"type": "stage_file"' in out and "rel.py" in out

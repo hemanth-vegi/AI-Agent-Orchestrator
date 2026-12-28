@@ -5867,38 +5867,45 @@ _TELEMETRY_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 
+_UI_IO_LOCK = threading.RLock()
+
+
 def _print_agent_text(text: str) -> None:
     global _ui_midline
-    print(text, end="", flush=True)
-    _ui_midline = not text.endswith("\n")
+    with _UI_IO_LOCK:
+        print(text, end="", flush=True)
+        _ui_midline = not text.endswith("\n")
 
 
 def _end_ui_line() -> None:
     """Close a half-written line of agent text so the next JSON event starts its own line."""
     global _ui_midline
-    if UI_MODE and _ui_midline:
-        print(flush=True)
-    _ui_midline = False
+    with _UI_IO_LOCK:
+        if UI_MODE and _ui_midline:
+            print(flush=True)
+        _ui_midline = False
 
 
-def _emit_stage_file(path: str, content: str) -> None:
+def _emit_stage_file(path: str, content: str, project: Path | None = None) -> None:
     """Hand one edited file to the extension's review (skipping `+0 -0` no-op files)."""
-    if response_grounding.is_noop_staged_file(path, content):
+    if response_grounding.is_noop_staged_file(path, content, project=project):
         return
     if UI_MODE:
-        _end_ui_line()
-        print(json.dumps({"type": "stage_file", "path": path, "content": content, "tool": "write_to_file"},
-                         ensure_ascii=False), flush=True)
+        with _UI_IO_LOCK:
+            _end_ui_line()
+            print(json.dumps({"type": "stage_file", "path": path, "content": content, "tool": "write_to_file"},
+                             ensure_ascii=False), flush=True)
 
 
 def _emit_ui_event(payload: dict[str, Any]) -> None:
     """Emit a single-line JSON telemetry event when running in UI_MODE."""
     if not UI_MODE:
         return
-    if _ui_midline and payload.get("phase") == "streaming":
-        return  # never break a sentence that is still being printed for a progress estimate
-    _end_ui_line()
-    print(json.dumps(payload, ensure_ascii=False), flush=True)
+    with _UI_IO_LOCK:
+        if _ui_midline and payload.get("phase") == "streaming":
+            return  # never break a sentence that is still being printed for a progress estimate
+        _end_ui_line()
+        print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
 def _safe_int_token(value: Any) -> int:
@@ -6142,8 +6149,11 @@ def make_pipeline_hooks(
             reply.error_category, reply.error = "user_denied", "You did not approve a Copilot action"
         return reply
 
+    active_attempts: set[int] = set()
+
     def start_attempt(attempt: dict[str, Any]) -> None:
         name, provider, model = attempt["agent"], attempt["provider"], attempt["model_id"]
+        active_attempts.add(int(attempt["attempt_number"]))
         state.update(
             active_agent=name, active_agent_label=attempt["label"], active_agent_provider=provider,
             active_agent_model_id=model, active_attempt_number=attempt["attempt_number"],
@@ -6168,16 +6178,19 @@ def make_pipeline_hooks(
                     quota_group(provider),
                 )
         state["attempts"].append(attempt)
-        for key in ("active_agent", "active_agent_label", "active_agent_provider", "active_agent_model_id",
-                    "active_attempt_number", "active_agent_started_at"):
-            state.pop(key, None)
+        active_attempts.discard(int(attempt["attempt_number"]))
+        if not active_attempts:
+            for key in ("active_agent", "active_agent_label", "active_agent_provider", "active_agent_model_id",
+                        "active_attempt_number", "active_agent_started_at"):
+                state.pop(key, None)
         record_event(state, "agent_attempt_failed" if category else "agent_attempt_completed", agent_name=name,
                      provider=provider, model_id=model, attempt_number=attempt["attempt_number"],
                      duration_seconds=attempt["duration_seconds"], sanitized_reason=attempt["error"])
 
     return specialist_pipeline.Hooks(
         identity=identity, blocked=blocked, copilot=copilot, start_attempt=start_attempt,
-        finish_attempt=finish_attempt, save=lambda: save_state(state), stage=_emit_stage_file, run_tests=run_tests,
+        finish_attempt=finish_attempt, save=lambda: save_state(state),
+        stage=lambda path, content: _emit_stage_file(path, content, project=project), run_tests=run_tests,
         redact=lambda text: redacted_error(str(text or "")), now=now_iso,
     )
 
@@ -8005,7 +8018,7 @@ def run(args: argparse.Namespace) -> int:
                         attempt["error_summary"] = classification_error[:400]
                         attempt["outcome"] = outcome
                         attempt["error"] = classification_error
-                if outcome == "complete" and UI_MODE and grounding.modified:
+                if outcome in {"complete", "needs_user"} and UI_MODE and grounding.modified:
                     _emit_ui_event({"type": "answer_reset"})
                     _print_agent_text(f"{attempt['response']}\n")
 

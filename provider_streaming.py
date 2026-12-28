@@ -34,6 +34,7 @@ DELTA_FLUSH_SECONDS = 0.1
 DELTA_FLUSH_CHARS = 80
 
 _clock = time.monotonic
+_state_lock = threading.RLock()
 _sink: Optional[EventSink] = None
 _session_tokens = 0
 _step_ids = itertools.count(1)
@@ -377,18 +378,21 @@ def read_ollama_stream(resp: Any, on_delta: DeltaCallback = _no_delta) -> Dict[s
 def set_sink(sink: Optional[EventSink]) -> None:
     """Install the event consumer (None disables telemetry) and restart the session total."""
     global _sink, _session_tokens, _failed_route
-    _sink = sink
-    _session_tokens = 0
-    _failed_route = None
+    with _state_lock:
+        _sink = sink
+        _session_tokens = 0
+        _failed_route = None
 
 
 def session_total() -> int:
-    return _session_tokens
+    with _state_lock:
+        return _session_tokens
 
 
 def set_session_total(tokens: int) -> None:
     global _session_tokens
-    _session_tokens = max(0, int(tokens))
+    with _state_lock:
+        _session_tokens = max(0, int(tokens))
 
 
 def ui_telemetry_requested() -> bool:
@@ -396,8 +400,10 @@ def ui_telemetry_requested() -> bool:
 
 
 def emit(event: Dict[str, Any]) -> None:
-    if _sink is not None:
-        _sink(event)
+    with _state_lock:
+        sink = _sink
+    if sink is not None:
+        sink(event)
 
 
 def estimate_tokens(chars: int) -> int:
@@ -477,18 +483,22 @@ class CallTelemetry:
         self._last_flush = self._last_usage = _clock()
         self._last_tokens = -1
         self._closed = False
-        if _failed_route is not None and _failed_route != (provider, model):
+        with _state_lock:
+            prev_failed = _failed_route
+            _failed_route = None
+        if prev_failed is not None and prev_failed != (provider, model):
             Step(
-                "failover", f"Switched to {route_label(provider, model)}", f"{route_label(*_failed_route)} failed"
+                "failover", f"Switched to {route_label(provider, model)}", f"{route_label(*prev_failed)} failed"
             ).finish()
-        _failed_route = None
         self._usage("preflight", self.input_tokens, 0, self.input_tokens, True)
 
     def _usage(self, phase: str, inp: int, out: int, total: int, estimated: bool) -> None:
+        with _state_lock:
+            session_total_now = _session_tokens + total
         emit({
             "type": "token_usage", "provider": self.provider, "model": self.model,
             "input_tokens": inp, "output_tokens": out, "total_tokens": total,
-            "session_total_tokens": _session_tokens + total, "estimated": estimated, "phase": phase,
+            "session_total_tokens": session_total_now, "estimated": estimated, "phase": phase,
         })
 
     def _flush_text(self) -> None:
@@ -551,9 +561,10 @@ class CallTelemetry:
             inp, out = self.input_tokens, estimate_tokens(self.output_chars)
             total = inp + out
         self._usage("final", inp, out, total, exact is None)
-        _session_tokens += total
-        if failed:
-            _failed_route = (self.provider, self.model)
+        with _state_lock:
+            _session_tokens += total
+            if failed:
+                _failed_route = (self.provider, self.model)
 
 
 def start_new_answer() -> None:
