@@ -60,6 +60,9 @@ try:
 except ImportError:
     validator = None  # type: ignore
 
+import repo_context
+import response_grounding
+
 try:
     from ollama_coding_agent import (
         is_binary_file,
@@ -2804,7 +2807,7 @@ def _build_system_instruction(provider: str, cwd: Path, read_only: bool = False)
             "    return 'Hello, world!'\n"
             "```\n"
             "For edits, use a ### FILE: path header and the supported SEARCH/REPLACE patch format. "
-            "For inspection only, use @@READ: relative/path@@ or @@LIST: relative/dir@@. "
+            "For inspection only, use @@READ: relative/path@@, @@READ_FILES: a.py, b.py@@, or @@LIST: relative/dir@@. "
             "Before editing an existing file you have not been shown, @@READ@@ it first and wait. "
             "If the request is conversational or lacks a concrete target, answer normally without file changes."
         )
@@ -2826,6 +2829,7 @@ def _build_system_instruction(provider: str, cwd: Path, read_only: bool = False)
         "- For new files, write the full file content inside the fenced block under ### FILE: <path>.\n"
         "- For reading or listing files (inspection only), emit:\n"
         "  @@READ: relative/path.py@@\n"
+        "  @@READ_FILES: file1.py, file2.py@@  (read multiple files concurrently in one turn)\n"
         "  @@LIST: relative/dir@@\n"
         "- Before editing an existing file you have not been shown, @@READ@@ it first and wait; never guess its contents.\n"
         "- Each SEARCH holds only the lines that change plus one or two lines around them, at most 25 lines, copied "
@@ -2948,6 +2952,17 @@ def extract_and_apply_edits(
                     "error": f"The edit was not kept because it breaks the file: {syntax_error}",
                 })
                 continue
+            if response_grounding.is_noop_staged_file(target_path, staged_content, project=cwd):
+                staged.pop(str(target_path), None)
+                edits.append({
+                    "path": str(target_path),
+                    "relative_path": fpath_str,
+                    "status": "unchanged",
+                    "result": {"status": "unchanged", "message": "No net diff (+0 -0); skipped staging."},
+                    "syntax_ok": not syntax_error,
+                    "syntax_error": syntax_error,
+                })
+                continue
             staged[str(target_path)] = staged_content
             edits.append({
                 "path": str(target_path),
@@ -3068,6 +3083,15 @@ def _normalize_tool_dict(parsed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     elif tn in {"read_file", "read", "view_file"}:
         path = params.get("path") or params.get("file") or parsed.get("path") or parsed.get("file") or ""
         return {"tool": "read_file", "path": str(path)}
+    elif tn in {"read_files", "read_multiple_files", "batch_read"}:
+        raw_paths = params.get("paths") or params.get("files") or parsed.get("paths") or parsed.get("files") or []
+        if isinstance(raw_paths, str):
+            paths_list = [p.strip() for p in re.split(r"[,\n]+", raw_paths) if p.strip()]
+        elif isinstance(raw_paths, list):
+            paths_list = [str(p).strip() for p in raw_paths if str(p).strip()]
+        else:
+            paths_list = []
+        return {"tool": "read_files", "paths": paths_list}
     elif tn in {"list_directory", "list_dir", "ls", "dir"}:
         path = params.get("path") or params.get("dir") or parsed.get("path") or parsed.get("dir") or "."
         return {"tool": "list_directory", "path": str(path)}
@@ -3106,6 +3130,14 @@ def extract_tool_requests(text: str) -> List[Dict[str, Any]]:
         elif fn_name in {"read_file", "read"}:
             path = params.get("path") or params.get("file") or body.strip()
             requests.append({"tool": "read_file", "path": path})
+        elif fn_name in {"read_files", "read_multiple_files", "batch_read"}:
+            raw_paths = params.get("paths") or params.get("files") or body.strip()
+            parsed_paths = safe_json_loads(raw_paths) if raw_paths.startswith("[") else None
+            if isinstance(parsed_paths, list):
+                paths_list = [str(p).strip() for p in parsed_paths if str(p).strip()]
+            else:
+                paths_list = [p.strip() for p in re.split(r"[,\n]+", raw_paths) if p.strip()]
+            requests.append({"tool": "read_files", "paths": paths_list})
         elif fn_name in {"list_directory", "ls", "dir"}:
             path = params.get("path") or params.get("dir") or "."
             requests.append({"tool": "list_directory", "path": path})
@@ -3380,19 +3412,30 @@ class ACPBridgeServer:
 
         seen_files: set[Path] = set()
         if write_intent:
-            room = PRELOAD_CHARS
+            preload_candidates: List[str] = []
             for name in expected_files:
                 ok, _, path = validate_safe_path(self.cwd, name, self.explicit_destination)
                 if not ok or path is None or not path.is_file() or path in seen_files:
                     continue
                 if re.search(rf"(?m)^--- (?:Attached Context|Active Editor)[^\r\n]*{re.escape(path.name)}", prompt_text):
                     continue
-                readable, text = self._current_text(path)
-                if not readable or len(text) > room:
-                    continue
-                room -= len(text)
-                seen_files.add(path)
-                messages[1]["content"] += "\n\n" + show_file(path, name)
+                preload_candidates.append(name)
+            if preload_candidates:
+                batch_pre = repo_context.read_files(
+                    self.cwd,
+                    preload_candidates,
+                    per_file_chars=PRELOAD_CHARS,
+                    total_chars=PRELOAD_CHARS,
+                    staged=self.staged,
+                    explicit_destination=self.explicit_destination,
+                )
+                for item in batch_pre:
+                    if not item.ok or item.resolved_path is None or item.truncated:
+                        continue
+                    if item.resolved_path in seen_files:
+                        continue
+                    seen_files.add(item.resolved_path)
+                    messages[1]["content"] += "\n\n" + show_file(item.resolved_path, item.requested)
             if shown:
                 messages[1]["content"] += (
                     "\n\nThe files above are complete and current. Do not read them again. Unless another file is "
@@ -3653,6 +3696,8 @@ class ACPBridgeServer:
                     syntax_checked[str(rel_p)] = None
                     if not ed.get("syntax_ok", True):
                         unresolved[edit_key] = f"{rel_p} has a syntax error: {ed.get('syntax_error')}"
+                if status == "unchanged":
+                    continue
                 if status == "staged":
                     had_file_edit = True
                     wrote_file_in_prompt = True
@@ -3700,42 +3745,87 @@ class ACPBridgeServer:
                             wrote_file_in_prompt = True
                             file_edit_notes.append(f"> 📝 Staged `{target_display}` for review\n")
 
-            # 2. Parse @@READ:@@, @@LIST:@@, and JSON inspection tool requests
+            # 2. Parse @@READ:@@, @@READ_FILES:@@, @@LIST:@@, and JSON inspection tool requests
             tool_outputs: List[str] = []
             edited_now = {Path(str(e["path"])) for e in applied_edits if e.get("path") and not e.get("error")}
             learned_more = False
             read_now: set[Path] = set()
             had_inspection_tool = False
             markers = provider_streaming.INSPECT_MARKER_RE.findall(raw_resp)
-            wants_read = [path for _kind, path in markers] + [
-                str(t.get("path") or t.get("file") or t.get("dir") or t.get("cmd") or t.get("command") or ".")
-                for t in extract_tool_requests(raw_resp)
-            ]
+            parsed_tools = extract_tool_requests(raw_resp)
+            wants_read: List[str] = []
+            for kind, raw_target in markers:
+                if kind == "READ_FILES":
+                    wants_read.extend(p.strip() for p in re.split(r"[,;\s]+", raw_target) if p.strip())
+                else:
+                    wants_read.append(raw_target.strip())
+            for t in parsed_tools:
+                if t.get("tool") == "read_files":
+                    wants_read.extend(str(p) for p in (t.get("paths") or []))
+                else:
+                    wants_read.append(str(t.get("path") or t.get("file") or t.get("dir") or t.get("cmd") or t.get("command") or "."))
             read_step = (
                 provider_streaming.Step("read", "Inspecting the workspace", ", ".join(wants_read)[:200])
                 if wants_read
                 else None
             )
 
-            def read_for_model(name: str) -> None:
-                nonlocal had_inspection_tool, learned_more
+            batch_read_names: List[str] = []
+            for kind, raw_target in markers:
+                if kind == "READ":
+                    batch_read_names.append(raw_target.strip())
+                elif kind == "READ_FILES":
+                    batch_read_names.extend(p.strip() for p in re.split(r"[,;\n]+", raw_target) if p.strip())
+
+            for tr in parsed_tools:
+                tname = tr.get("tool", "")
+                if tname in {"read_file", "read"}:
+                    batch_read_names.append(str(tr.get("path") or tr.get("file") or ""))
+                elif tname == "read_files":
+                    batch_read_names.extend(str(p).strip() for p in (tr.get("paths") or []) if str(p).strip())
+
+            if batch_read_names:
                 had_inspection_tool = True
-                val_ok, val_err, full_f = validate_safe_path(self.cwd, name, self.explicit_destination)
-                if not val_ok or full_f is None:
-                    learned_more = True
-                    tool_outputs.append(f"[TOOL: read_file '{name}'] ERROR: {val_err}")
-                elif full_f not in read_now:
+                batch_budget = max(0, READ_CHARS_PER_STEP - sum(map(len, tool_outputs)))
+                batch_results = repo_context.read_files(
+                    self.cwd,
+                    batch_read_names,
+                    per_file_chars=READ_CHARS_PER_STEP,
+                    total_chars=max(batch_budget, READ_CHARS_PER_STEP),
+                    staged=self.staged,
+                    explicit_destination=self.explicit_destination,
+                )
+                for res_item in batch_results:
+                    if not res_item.ok or res_item.resolved_path is None:
+                        learned_more = True
+                        tool_outputs.append(f"[TOOL: read_file '{res_item.requested}'] ERROR: {res_item.error}")
+                        continue
+                    full_f = res_item.resolved_path
+                    if full_f in read_now:
+                        continue
                     if sum(map(len, tool_outputs)) > READ_CHARS_PER_STEP:
                         learned_more = True
-                        tool_outputs.append(f"[TOOL: read_file '{name}'] not shown: too many files at once. Ask again if needed.")
-                        return
+                        tool_outputs.append(
+                            f"[TOOL: read_file '{res_item.requested}'] not shown: too many files at once. Ask again if needed."
+                        )
+                        continue
                     read_now.add(full_f)
                     seen_files.add(full_f)
                     learned_more = learned_more or full_f not in edited_now
-                    tool_outputs.append(show_file(full_f, name))
-
-            for rpath in (path for kind, path in markers if kind == "READ"):
-                read_for_model(rpath.strip())
+                    header = f"[TOOL: read_file '{res_item.requested}']:"
+                    self.report_file_read(full_f)
+                    text_body = res_item.content
+                    if full_f not in shown and len(text_body) > 40 and text_body in prompt_text:
+                        shown[full_f] = text_body
+                    old = shown.get(full_f)
+                    if old == text_body:
+                        tool_outputs.append(f"{header} unchanged, its current content is already shown above.")
+                    else:
+                        if old and len(old) > 40:
+                            for message in messages:
+                                message["content"] = message["content"].replace(old, "[older copy removed]")
+                        shown[full_f] = text_body
+                        tool_outputs.append(f"{header}\n{text_body}")
 
             for lpath in (path for kind, path in markers if kind == "LIST"):
                 val_ok, val_err, full_d = validate_safe_path(self.cwd, lpath.strip(), self.explicit_destination)
@@ -3746,7 +3836,7 @@ class ACPBridgeServer:
                     tool_outputs.append(f"[TOOL: list_directory '{lpath}']:\n{list_txt}")
                 had_inspection_tool = learned_more = True
 
-            for tr in extract_tool_requests(raw_resp):
+            for tr in parsed_tools:
                 tname = tr.get("tool", "")
                 if tname == "shell":
                     cmd = tr.get("cmd") or tr.get("command") or ""
@@ -3762,8 +3852,6 @@ class ACPBridgeServer:
                         ok_l, list_txt = safe_list_directory(full_d)
                         tool_outputs.append(f"[TOOL: list_directory '{dpath}']:\n{list_txt}")
                     had_inspection_tool = learned_more = True
-                elif tname in {"read_file", "read"}:
-                    read_for_model(str(tr.get("path") or tr.get("file") or ""))
 
             if read_step is not None:
                 read_failed = bool(tool_outputs) and all("] ERROR:" in o for o in tool_outputs)

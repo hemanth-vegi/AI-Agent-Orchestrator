@@ -364,6 +364,7 @@
     "enabled": true,
     "max_files": 8,
     "max_brief_tokens": 3000,
+    "max_parallel_editors": 2,
     "max_seconds": 600,
     "scout_seconds": 30,
     "architect_seconds": 60,

@@ -11,7 +11,9 @@ import ast
 import json
 import os
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -19,11 +21,14 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 import project_tests
 import provider_policy
 import provider_streaming
+import repo_context
+import response_grounding
 import workspace_guard
 
 DEFAULTS: Dict[str, Any] = {
     "max_files": 8,
     "max_brief_tokens": 3000,
+    "max_parallel_editors": 2,
     "max_file_chars": 60_000,
     "max_seconds": 600,
     "scout_seconds": 30,
@@ -74,6 +79,7 @@ _COMMANDS = r"(?:python3?|py|pytest|ruff|mypy|npm|npx|node|git|pip|uv|docker|mak
 _CONTEXT_ONLY = (
     re.compile(rf"`{_COMMANDS}\s[^`\n]*`"),
     re.compile(rf"(?<![\w.-]){_COMMANDS}(?:\s+(?:-[\w=.-]+|[\w./\\-]+\.\w+|run|test|check|install|build))+"),
+    re.compile(r"\b\w+\s*=\s*[\w.]+\.\w+"),
     re.compile(
         r"(?i)\b(?:do not|don't|never|without)\s+(?:touch|chang|modif|edit|updat|alter|remov|delet)\w*"
         r"(?:(?![.;]\s)[^\n;])*"
@@ -202,6 +208,8 @@ class PlanItem:
     action: str
     goal: str
     verify_hint: str = ""
+    depends_on: List[str] = field(default_factory=list)
+    wave: int = 1
     content: Optional[str] = None  # staged for review
     draft: Optional[str] = None  # applied, but it did not pass the syntax check
     problem: str = ""
@@ -210,6 +218,7 @@ class PlanItem:
     author: str = ""  # the agent whose answer is in ``content`` or ``draft``
     failed: set = field(default_factory=set)  # agents that gave no usable answer for this file
     repaired: bool = False
+    test_repaired: bool = False
 
 
 @dataclass
@@ -271,7 +280,7 @@ def outline(name: str, text: str, room: int) -> str:
 
 
 def build_brief(project: Path, files: Sequence[str], all_files: Sequence[str], extra: str, max_tokens: int) -> str:
-    """Workspace structure and the relevant files, never longer than ``max_tokens``."""
+    """Workspace structure, compact AST signatures, and relevant files, never longer than ``max_tokens``."""
     room = max_tokens * CHARS_PER_TOKEN
     listing, used = [], 0
     for name in all_files:
@@ -283,10 +292,35 @@ def build_brief(project: Path, files: Sequence[str], all_files: Sequence[str], e
     parts = ["WORKSPACE FILES:\n" + ("\n".join(listing) or "(empty workspace)")]
     if extra.strip():
         parts.append("CONTEXT FROM THE CHAT:\n" + extra.strip()[:room // 5])
+
+    # Concurrent batch read with workspace-boundary and secret-file guards.
+    batch = repo_context.read_files(
+        project,
+        files,
+        per_file_chars=max(room, 60_000),
+        total_chars=max(room * 4, 240_000),
+    )
+    texts = [(item.relative_path, item.content) for item in batch if item.ok]
+
+    # Compact AST / signature map capped tightly so Groq stays safely under 8K TPM.
+    sig_room = min(room // 6, 1200)
+    if sig_room >= 80 and texts:
+        sig_parts: List[str] = []
+        sig_used = 0
+        for name, text in texts:
+            left_sig = sig_room - sig_used - (2 if sig_parts else 0)
+            if left_sig < 40:
+                break
+            sig = repo_context.extract_file_signatures(name, text, max_chars=min(400, left_sig))
+            if sig:
+                sig_parts.append(sig)
+                sig_used += len(sig) + (2 if len(sig_parts) > 1 else 0)
+        if sig_parts:
+            parts.append("REPO SIGNATURES:\n" + "\n\n".join(sig_parts)[:sig_room])
+
     left = room - sum(len(p) + 2 for p in parts)
-    texts = [(name, read_text(project / name)) for name in files]
     # Small files first, so that the room they do not use goes to the larger ones.
-    waiting = sorted(((n, t) for n, t in texts if t is not None), key=lambda item: len(item[1]))
+    waiting = sorted(texts, key=lambda item: len(item[1]))
     for index, (name, text) in enumerate(waiting):
         header = f"--- {name} ({text.count(chr(10)) + 1} lines) ---\n"
         share = left // (len(waiting) - index) - len(header) - 2
@@ -339,6 +373,28 @@ def plan_path(project: Path, raw: Any) -> str:
     return name
 
 
+def _parse_depends_on(raw: Any, project: Path, self_name: str) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw_list = [raw] if raw.strip() else []
+    elif isinstance(raw, list):
+        raw_list = raw
+    else:
+        raise ValueError("'depends_on' must be a list of relative file paths")
+    deps: List[str] = []
+    seen = {self_name.lower()}
+    for entry in raw_list:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        dep = plan_path(project, entry)
+        key = dep.lower()
+        if key not in seen:
+            seen.add(key)
+            deps.append(dep)
+    return deps
+
+
 def parse_plan(text: str, project: Path) -> List[PlanItem]:
     """The Architect's checklist. Raises ValueError that says what is wrong, for the repair request."""
     data = parse_json(text)
@@ -358,13 +414,58 @@ def parse_plan(text: str, project: Path) -> List[PlanItem]:
             raise ValueError(f"item {number} has action {action!r}; only 'create' and 'edit' are allowed")
         name = plan_path(project, entry["file"])
         goal, hint = entry["goal"].strip(), str(entry.get("verify_hint") or "").strip()
+        deps = _parse_depends_on(entry.get("depends_on"), project, name)
         same = items.get(name.lower())
         if same is not None:
             same.goal += "\n" + goal
+            for dep in deps:
+                if dep.lower() not in {d.lower() for d in same.depends_on} and dep.lower() != same.file.lower():
+                    same.depends_on.append(dep)
             continue
         # The disk decides, not the model.
-        items[name.lower()] = PlanItem(name, "edit" if (project / name).is_file() else "create", goal, hint)
+        items[name.lower()] = PlanItem(
+            name, "edit" if (project / name).is_file() else "create", goal, hint, depends_on=deps
+        )
     return list(items.values())
+
+
+def compute_waves(items: Sequence[PlanItem]) -> Tuple[List[List[PlanItem]], bool]:
+    """Group plan items into topological dependency waves.
+
+    Returns ``(waves, has_cycle)``. Dependencies referencing files not in ``items``
+    are treated as already satisfied (on disk). If a dependency cycle is detected,
+    falls back cleanly to sequential single-file waves in the original plan order.
+    """
+    if not items:
+        return [], False
+    by_key = {item.file.lower(): item for item in items}
+    remaining = list(items)
+    completed: set[str] = set()
+    waves: List[List[PlanItem]] = []
+
+    while remaining:
+        ready = [
+            item for item in remaining
+            if all(
+                (dep.lower() not in by_key) or (dep.lower() in completed)
+                for dep in item.depends_on
+            )
+        ]
+        if not ready:
+            # Cycle detected: fall back deterministically to sequential order.
+            seq_waves = [[item] for item in items]
+            for idx, item in enumerate(items, 1):
+                item.wave = idx
+            return seq_waves, True
+        wave_num = len(waves) + 1
+        for item in ready:
+            item.wave = wave_num
+            completed.add(item.file.lower())
+        waves.append(ready)
+        ready_keys = {item.file.lower() for item in ready}
+        remaining = [item for item in remaining if item.file.lower() not in ready_keys]
+
+    return waves, False
 
 
 def _fenced_blocks(text: str) -> List[str]:
@@ -416,7 +517,7 @@ def apply_answer(answer: str, item: PlanItem, base: Optional[str]) -> str:
                 raise ValueError("only a part of the file was sent, and it would replace all of it")
         if base and "\r\n" in base:
             content = content.replace("\n", "\r\n")
-    if base is not None and content == base:
+    if base is not None and not response_grounding.has_real_diff(base, content):
         raise ValueError("the answer changes nothing in the file")
     return content
 
@@ -582,9 +683,10 @@ SCOUT_RULES = (
 )
 ARCHITECT_RULES = """You are the architect of a coding pipeline. Turn the request into a checklist of file changes.
 Answer with only a JSON array, no other text:
-[{"file": "relative/path", "action": "create" or "edit", "goal": "exact scoped change", "verify_hint": "how to check it"}]
+[{"file": "relative/path", "action": "create" or "edit", "goal": "exact scoped change", "depends_on": ["core/file.py"], "verify_hint": "how to check it"}]
 Rules:
 - One item per file, and at most %d items, in the order they should be written: files that others depend on come first.
+- Optional "depends_on": list of relative paths from this plan that must be edited first (default []). Put core modules in Wave 1 with "depends_on": [], and dependent files (CLI, callers, tests) with "depends_on" pointing to those core modules so they can be edited in parallel with refreshed signatures.
 - Include every file the request asks to create or change. Leave out files it names only for context.
 - Each file is written by another model that sees only that file and its goal, not the request. So put every exact name, value, version, signature and import that the file needs into its goal, in one to five sentences.
 - Paths are relative to the workspace root. Never use absolute paths or "..".
@@ -634,9 +736,11 @@ class Pipeline:
         self.stopped = False  # the user refused an action, so nothing more may be started
         self.test_result: Optional[project_tests.TestResult] = None
         self.deadline = time.monotonic() + settings["max_seconds"]
-        self.info: Dict[str, Any] = {"status": "running", "phases": {}, "plan": []}
+        self.info: Dict[str, Any] = {"status": "running", "phases": {}, "plan": [], "waves": []}
         state["specialist_pipeline"] = self.info
         self._env: Optional[Dict[str, str]] = None
+        self._lock = threading.RLock()
+        self._tls = threading.local()
 
     # ---- routes
 
@@ -656,22 +760,25 @@ class Pipeline:
         """One recorded model call, or None when the route may not or cannot be used now."""
         provider, model = self.hooks.identity(agent)
         name, label = str(agent.get("name")), str(agent.get("label") or agent.get("name"))
-        if self.stopped or provider in self.unavailable or self._seconds_left() < 5:
-            return None
-        attempt: Dict[str, Any] = {
-            "attempt_number": len(self.state["attempts"]) + 1, "agent": name, "label": label, "provider": provider,
-            "model_id": model, "phase": phase, "file": file or None, "started_at": self.hooks.now(), "response": "",
-        }
-        why = self.hooks.blocked(agent) or self._too_large(provider, messages)
-        if why:
-            # A route that is too small for one prompt may still take the next one.
-            if not why.startswith("Needs"):
-                self.unavailable[provider] = why
-            attempt.update(outcome="skipped_not_suitable", error=self.hooks.redact(why), finished_at=self.hooks.now())
-            self.state["attempts"].append(attempt)
-            self.hooks.save()
-            return None
-        self.hooks.start_attempt(attempt)
+        with self._lock:
+            if self.stopped or provider in self.unavailable or self._seconds_left() < 5:
+                return None
+            attempt: Dict[str, Any] = {
+                "attempt_number": len(self.state["attempts"]) + 1, "agent": name, "label": label, "provider": provider,
+                "model_id": model, "phase": phase, "file": file or None, "started_at": self.hooks.now(), "response": "",
+            }
+            why = self.hooks.blocked(agent) or self._too_large(provider, messages)
+            if why:
+                # A route that is too small for one prompt may still take the next one.
+                if not why.startswith("Needs"):
+                    self.unavailable[provider] = why
+                attempt.update(outcome="skipped_not_suitable", error=self.hooks.redact(why), finished_at=self.hooks.now())
+                self.state["attempts"].append(attempt)
+                self._tls.last_attempt = attempt
+                self.hooks.save()
+                return None
+            self._tls.last_attempt = attempt
+            self.hooks.start_attempt(attempt)
         started = time.monotonic()
         seconds = min(self.settings["copilot_seconds"] if provider == "github" else seconds, self._seconds_left())
         try:
@@ -691,33 +798,36 @@ class Pipeline:
         chars = sum(len(m["content"]) for m in messages)
         guess = (provider_streaming.estimate_tokens(chars), provider_streaming.estimate_tokens(len(reply.text)))
         inp, out, total = used or (*guess, sum(guess))
-        attempt.update(
-            outcome="failed" if reply.error_category else "complete",
-            model_id=reply.model or model,
-            response=self.hooks.redact(reply.text)[:4000],
-            error=self.hooks.redact(reply.error)[:400] or None,
-            error_category=reply.error_category or None,
-            error_summary=self.hooks.redact(reply.error)[:400] or None,
-            status_code=reply.status_code,
-            finished_at=self.hooks.now(),
-            duration_seconds=round(time.monotonic() - started, 3),
-            tokens={"input": inp, "output": out, "total": total, "estimated": used is None},
-            provider_usage_metadata=[{"kind": "usage", **reply.usage}] if used else [],
-            model_request_sent=True, agent_response_received=bool(reply.text.strip()), staged_files=[],
-        )
-        self.stopped = reply.error_category == "user_denied"
-        if reply.error_category in UNAVAILABLE or (reply.status_code or 0) in {401, 402, 403, 404, 429}:
-            self.unavailable[provider] = reply.error or reply.error_category
-        phase_info = self.info["phases"].setdefault(
-            phase, {"calls": 0, "seconds": 0.0, "input_tokens": 0, "output_tokens": 0, "routes": []})
-        phase_info["calls"] += 1
-        phase_info["seconds"] = round(phase_info["seconds"] + attempt["duration_seconds"], 3)
-        phase_info["input_tokens"] += inp
-        phase_info["output_tokens"] += out
-        route = provider_policy.route_label(provider, attempt["model_id"])
-        if route not in phase_info["routes"]:
-            phase_info["routes"].append(route)
-        self.hooks.finish_attempt(attempt)
+        with self._lock:
+            attempt.update(
+                attempt_number=len(self.state["attempts"]) + 1,
+                outcome="failed" if reply.error_category else "complete",
+                model_id=reply.model or model,
+                response=self.hooks.redact(reply.text)[:4000],
+                error=self.hooks.redact(reply.error)[:400] or None,
+                error_category=reply.error_category or None,
+                error_summary=self.hooks.redact(reply.error)[:400] or None,
+                status_code=reply.status_code,
+                finished_at=self.hooks.now(),
+                duration_seconds=round(time.monotonic() - started, 3),
+                tokens={"input": inp, "output": out, "total": total, "estimated": used is None},
+                provider_usage_metadata=[{"kind": "usage", **reply.usage}] if used else [],
+                model_request_sent=True, agent_response_received=bool(reply.text.strip()), staged_files=[],
+            )
+            if reply.error_category == "user_denied":
+                self.stopped = True
+            if reply.error_category in UNAVAILABLE or (reply.status_code or 0) in {401, 402, 403, 404, 429}:
+                self.unavailable[provider] = reply.error or reply.error_category
+            phase_info = self.info["phases"].setdefault(
+                phase, {"calls": 0, "seconds": 0.0, "input_tokens": 0, "output_tokens": 0, "routes": []})
+            phase_info["calls"] += 1
+            phase_info["seconds"] = round(phase_info["seconds"] + attempt["duration_seconds"], 3)
+            phase_info["input_tokens"] += inp
+            phase_info["output_tokens"] += out
+            route = provider_policy.route_label(provider, attempt["model_id"])
+            if route not in phase_info["routes"]:
+                phase_info["routes"].append(route)
+            self.hooks.finish_attempt(attempt)
         return reply
 
     def _too_large(self, provider: str, messages: List[Dict[str, str]]) -> str:
@@ -732,10 +842,12 @@ class Pipeline:
     def _ask_provider(self, provider: str, model: str, messages: List[Dict[str, str]], seconds: float) -> Reply:
         import acp_provider_bridge as bridge
 
-        if self._env is None:
-            self._env = bridge.load_env()
+        with self._lock:
+            if self._env is None:
+                self._env = bridge.load_env()
+            env = self._env
         with provider_streaming.stream_limits(seconds), provider_streaming.hidden_text():
-            raw = bridge.call_provider_messages(provider, model, messages, self._env, timeout=max(3, int(seconds)))
+            raw = bridge.call_provider_messages(provider, model, messages, env, timeout=max(3, int(seconds)))
         result = bridge._coerce_provider_result(raw, provider, model)
         category, error = result.error_category or "", result.error_summary or ""
         if not category and bridge._is_token_depleted(result.finish_reason):
@@ -744,10 +856,16 @@ class Pipeline:
 
     def _fail_last(self, reason: str) -> None:
         """The last call worked, but its answer could not be used."""
-        attempt = self.state["attempts"][-1]
-        attempt.update(outcome="failed", error_category="unusable_answer", error=self.hooks.redact(reason)[:400],
-                       error_summary=self.hooks.redact(reason)[:400])
-        self.hooks.save()
+        with self._lock:
+            attempt = getattr(self._tls, "last_attempt", None)
+            if attempt is None and self.state["attempts"]:
+                attempt = self.state["attempts"][-1]
+            if attempt is not None:
+                attempt.update(
+                    outcome="failed", error_category="unusable_answer", error=self.hooks.redact(reason)[:400],
+                    error_summary=self.hooks.redact(reason)[:400],
+                )
+            self.hooks.save()
 
     @staticmethod
     def _step(label: str, detail: str = "") -> provider_streaming.Step:
@@ -849,13 +967,16 @@ class Pipeline:
         return why
 
     def _save_plan(self) -> None:
-        self.info["plan"] = [
-            {"file": i.file, "action": i.action, "goal": self.hooks.redact(i.goal)[:1000], "verify_hint": i.verify_hint[:300],
-             "status": "staged" if i.content is not None else "open", "editor": i.editor or None,
-             "problem": self.hooks.redact(i.problem)[:300] or None, "repaired": i.repaired, "repaired_by": i.repairer or None}
-            for i in self.items
-        ]
-        self.hooks.save()
+        with self._lock:
+            self.info["plan"] = [
+                {"file": i.file, "action": i.action, "goal": self.hooks.redact(i.goal)[:1000],
+                 "depends_on": list(i.depends_on), "wave": i.wave, "verify_hint": i.verify_hint[:300],
+                 "status": "staged" if i.content is not None else "open", "editor": i.editor or None,
+                 "problem": self.hooks.redact(i.problem)[:300] or None, "repaired": i.repaired,
+                 "repaired_by": i.repairer or None}
+                for i in self.items
+            ]
+            self.hooks.save()
 
     # ---- phase 3
 
@@ -863,14 +984,17 @@ class Pipeline:
         return str(self.project / item.file)
 
     def staged(self) -> Dict[str, str]:
-        return {self._path(i): i.content for i in self.items if i.content is not None}
+        with self._lock:
+            raw = {self._path(i): i.content for i in self.items if i.content is not None}
+        return response_grounding.filter_noop_staged_contents(self.project, raw)
 
     def _original(self, item: PlanItem) -> Optional[str]:
         return read_text(self.project / item.file) if (self.project / item.file).is_file() else None
 
     def _reference(self, item: Optional[PlanItem], room: int = 9000) -> str:
         """Code that ``item`` has to match: other files of this run, named in the request, or imported by its tests."""
-        staged = {i.file: i.content for i in self.items if i.content is not None}
+        with self._lock:
+            staged = {i.file: i.content for i in self.items if i.content is not None}
         texts = [staged.get(item.file) or self._original(item) or ""] if item else list(staged.values())
         modules = {
             word for text in texts
@@ -880,9 +1004,15 @@ class Pipeline:
         named = [n for n in every if re.search(rf"(?<![\w-]){re.escape(n.rsplit('/', 1)[-1])}(?![\w-])", self.task)]
         imported = [n for n in every if n.endswith(".py") and n.rsplit("/", 1)[-1][:-3] in modules]
         names = [n for n in dict.fromkeys([*staged, *named, *imported]) if item is None or n.lower() != item.file.lower()]
+        to_read = [n for n in names if n not in staged]
+        batch_map = {
+            r.relative_path: r.content
+            for r in repo_context.read_files(self.project, to_read, per_file_chars=room, total_chars=room * 3)
+            if r.ok
+        } if to_read else {}
         parts: List[str] = []
         for index, name in enumerate(names):
-            text = staged.get(name) or read_text(self.project / name)
+            text = staged.get(name) or batch_map.get(name)
             share = room // (len(names) - index) - len(name) - 12
             if text and share > 80:
                 parts.append(f"--- {name} ---\n{outline(name, text, share)}")
@@ -890,14 +1020,14 @@ class Pipeline:
         return "\n\n".join(parts)
 
     def edit(self, item: PlanItem, routes: Sequence[Dict[str, Any]], phase: str, title: str, problem: str = "",
-             reference: str = "") -> bool:
+             reference: str = "", contract_map: str = "") -> bool:
         """Get one usable answer for one file. True when it is staged; a broken one is kept as a draft."""
         original = self._original(item)
         if original is None and (self.project / item.file).is_file():
             item.problem = "it is not a UTF-8 text file"
             return False
         base = item.content if item.content is not None else item.draft if item.draft is not None else original
-        messages = self._edit_messages(item, base, problem, reference)
+        messages = self._edit_messages(item, base, problem, reference, contract_map)
         for agent in routes:
             name, provider = str(agent.get("name")), self.hooks.identity(agent)[0]
             if provider != "github" and len(base or "") > self.settings["max_file_chars"]:
@@ -911,12 +1041,14 @@ class Pipeline:
             if reply is None:
                 step.finish("warning", f"{self._who(agent)} is not available")
                 continue
-            attempt = self.state["attempts"][-1]
+            attempt = getattr(self._tls, "last_attempt", None)
             try:
                 if reply.error_category:
                     raise ValueError(reply.error or reply.error_category)
                 content = self._copilot_edit(reply.edits, item) if reply.edits is not None else apply_answer(
                     reply.text, item, base)
+                if original is not None and not response_grounding.has_real_diff(original, content):
+                    raise ValueError("the answer changes nothing in the file")
             except ValueError as exc:
                 item.failed.add(name)
                 item.problem = self.hooks.redact(str(exc))
@@ -926,21 +1058,25 @@ class Pipeline:
                 continue
             broken = syntax_problem(item.file, content, original or "")
             if broken:
-                if item.content is None:
-                    item.draft, item.author = content, name
-                    item.editor = item.editor or self._who(agent)
-                item.problem = broken
-                attempt["syntax_error"] = self.hooks.redact(broken)[:400]
+                with self._lock:
+                    if item.content is None:
+                        item.draft, item.author = content, name
+                        item.editor = item.editor or self._who(agent)
+                    item.problem = broken
+                    if attempt is not None:
+                        attempt["syntax_error"] = self.hooks.redact(broken)[:400]
                 step.finish("warning", f"{self._who(agent)}: the result has a syntax error")
                 self._save_plan()
                 return False
-            item.content, item.draft, item.problem, item.author = content, None, "", name
-            if phase == "repair" and item.editor:
-                item.repairer = self._who(agent)
-            else:
-                item.editor = self._who(agent)
-            attempt["staged_files"], attempt["file_editing_verified"] = [self._path(item)], True
-            self.hooks.stage(self._path(item), content)
+            with self._lock:
+                item.content, item.draft, item.problem, item.author = content, None, "", name
+                if phase == "repair" and item.editor:
+                    item.repairer = self._who(agent)
+                else:
+                    item.editor = self._who(agent)
+                if attempt is not None:
+                    attempt["staged_files"], attempt["file_editing_verified"] = [self._path(item)], True
+                self.hooks.stage(self._path(item), content)
             self._save_plan()
             step.finish("done", self._who(agent))
             return True
@@ -955,11 +1091,19 @@ class Pipeline:
             raise ValueError("Copilot made no change to this file")
         return content
 
-    def _edit_messages(self, item: PlanItem, base: Optional[str], problem: str, reference: str) -> List[Dict[str, str]]:
+    def _edit_messages(self, item: PlanItem, base: Optional[str], problem: str, reference: str,
+                       contract_map: str = "") -> List[Dict[str, str]]:
         parts = [f"FILE: {item.file}", f"GOAL:\n{item.goal}"]
-        done = staged_summary(i for i in self.items if i is not item)
+        with self._lock:
+            done = staged_summary(i for i in self.items if i is not item)
         if done:
             parts.append(f"ALREADY DONE IN THIS RUN: {done}")
+        if contract_map:
+            parts.append(
+                "LIVE SIGNATURES OF STAGED DEPENDENCY FILES "
+                "(match these exact names, parameter defaults, and return keys; do not edit them):\n"
+                + contract_map
+            )
         if problem:
             parts.append(f"PROBLEM TO FIX NOW:\n{problem}")
         if reference:
@@ -971,15 +1115,100 @@ class Pipeline:
             {"role": "user", "content": "\n\n".join(parts)},
         ]
 
-    def edit_all(self) -> None:
-        # With one file there are no earlier ones to stay consistent with, so it gets the code around it instead.
-        reference = self._reference(self.items[0], 6000) if len(self.items) == 1 else ""
-        for number, item in enumerate(self.items, 1):
-            if self.stopped or self._seconds_left() < 5:
-                item.problem = "you stopped the run" if self.stopped else "the time limit for this run was reached"
+    def _wave_contract_map(self, item: PlanItem, staged_sigs: Mapping[str, str], max_chars: int = 2400) -> str:
+        """Compact AST signature map for ``item`` from prior waves, prioritizing its ``depends_on`` files."""
+        if not staged_sigs:
+            return ""
+        by_lower = {k.lower(): (k, v) for k, v in staged_sigs.items() if v}
+        ordered_keys: List[str] = []
+        for dep in item.depends_on:
+            hit = by_lower.get(dep.lower())
+            if hit and hit[0] not in ordered_keys:
+                ordered_keys.append(hit[0])
+        for k in staged_sigs:
+            if k not in ordered_keys and k.lower() != item.file.lower():
+                ordered_keys.append(k)
+        sections: List[str] = []
+        used = 0
+        for key in ordered_keys:
+            sig = staged_sigs.get(key) or ""
+            if not sig:
                 continue
-            self.edit(item, self.routes("editor"), "editor", f"Editor [{number}/{len(self.items)}]",
-                      reference=reference)
+            extra = len(sig) + (2 if sections else 0)
+            if used + extra > max_chars:
+                left = max_chars - used - (2 if sections else 0)
+                if left >= 80:
+                    sections.append(sig[:left])
+                break
+            sections.append(sig)
+            used += extra
+        return "\n\n".join(sections)
+
+    def edit_all(self) -> None:
+        waves, has_cycle = compute_waves(self.items)
+        self.info["dependency_cycle_fallback"] = has_cycle
+        self.info["waves"] = []
+        # With one file there are no earlier ones to stay consistent with, so it gets the code around it instead.
+        single_ref = self._reference(self.items[0], 6000) if len(self.items) == 1 else ""
+        index_by_file = {item.file.lower(): idx for idx, item in enumerate(self.items, 1)}
+        total = len(self.items)
+        max_workers = max(1, int(self.settings.get("max_parallel_editors", 2)))
+        staged_sigs: Dict[str, str] = {}
+
+        for wave_idx, wave_items in enumerate(waves, 1):
+            wave_started = time.monotonic()
+            run_parallel = wave_idx >= 2 and len(wave_items) > 1 and max_workers > 1 and not has_cycle
+            if run_parallel:
+                def _run_one(target_item: PlanItem) -> None:
+                    num = index_by_file[target_item.file.lower()]
+                    if self.stopped or self._seconds_left() < 5:
+                        target_item.problem = (
+                            "you stopped the run" if self.stopped else "the time limit for this run was reached"
+                        )
+                        return
+                    cmap = self._wave_contract_map(target_item, staged_sigs)
+                    try:
+                        self.edit(
+                            target_item, self.routes("editor"), "editor",
+                            f"Editor [{num}/{total}]", contract_map=cmap,
+                        )
+                    except Exception as exc:
+                        target_item.problem = self.hooks.redact(f"parallel editor error: {exc}")
+
+                workers = min(max_workers, len(wave_items))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(_run_one, item) for item in wave_items]
+                    for fut in as_completed(futures):
+                        try:
+                            fut.result()
+                        except Exception:
+                            pass
+            else:
+                for item in wave_items:
+                    num = index_by_file[item.file.lower()]
+                    if self.stopped or self._seconds_left() < 5:
+                        item.problem = "you stopped the run" if self.stopped else "the time limit for this run was reached"
+                        continue
+                    cmap = self._wave_contract_map(item, staged_sigs) if wave_idx >= 2 else ""
+                    self.edit(
+                        item, self.routes("editor"), "editor", f"Editor [{num}/{total}]",
+                        reference=single_ref, contract_map=cmap,
+                    )
+
+            # Re-extract live AST signatures from files staged in this wave for downstream waves.
+            for item in wave_items:
+                if item.content is not None:
+                    sig = repo_context.extract_file_signatures(item.file, item.content, max_chars=900)
+                    if sig:
+                        staged_sigs[item.file] = sig
+
+            self.info["waves"].append({
+                "wave": wave_idx,
+                "files": [i.file for i in wave_items],
+                "parallel": run_parallel,
+                "seconds": round(time.monotonic() - wave_started, 3),
+            })
+            self._save_plan()
 
     # ---- phase 4
 
@@ -995,10 +1224,16 @@ class Pipeline:
             routes.sort(key=lambda a: (self.hooks.identity(a)[0] != "github", str(a.get("name")) in item.failed))
         return routes
 
-    def _repair(self, item: PlanItem, problem: str, reference: str = "") -> bool:
-        if item.repaired or self._seconds_left() < 5:
-            return False
-        item.repaired = True
+    def _repair(self, item: PlanItem, problem: str, reference: str = "", *, for_tests: bool = False) -> bool:
+        if for_tests:
+            if item.test_repaired or self._seconds_left() < 5:
+                return False
+            item.test_repaired = True
+            item.repaired = True
+        else:
+            if item.repaired or self._seconds_left() < 5:
+                return False
+            item.repaired = True
         return self.edit(item, self._repair_routes(item), "repair", "Repair:", problem, reference)
 
     def verify(self) -> None:
@@ -1019,7 +1254,7 @@ class Pipeline:
             if self.test_result is None or self.test_result.status != "failed":
                 break
             item, fix = self._diagnose(self.test_result)
-            if item is None or not self._repair(item, fix, self._reference(item)):
+            if item is None or not self._repair(item, fix, self._reference(item), for_tests=True):
                 break
             self._run_tests()
         self._save_plan()
@@ -1050,7 +1285,7 @@ class Pipeline:
 
     def _diagnose(self, result: project_tests.TestResult) -> Tuple[Optional[PlanItem], str]:
         """The one staged file to repair for these failures, and what to tell its editor."""
-        done = {i.file.lower(): i for i in self.items if i.content is not None and not i.repaired}
+        done = {i.file.lower(): i for i in self.items if i.content is not None and not i.test_repaired}
         if not done:
             return None, ""
         output = self.hooks.redact(result.output)
@@ -1119,7 +1354,8 @@ class Pipeline:
             return Outcome("no_plan", reason=why or "the plan is empty")
         self.edit_all()
         self.verify()
-        done = [i for i in self.items if i.content is not None]
+        real_staged = self.staged()
+        done = [i for i in self.items if i.content is not None and self._path(i) in real_staged]
         tests_fail = self.test_result is not None and self.test_result.status == "failed"
         complete = len(done) == len(self.items) and not self.dropped and not tests_fail
         return Outcome("complete" if complete else "incomplete", self.hooks.redact(self._summary(done)))
@@ -1127,11 +1363,15 @@ class Pipeline:
     def _summary(self, done: List[PlanItem]) -> str:
         total = len(self.items) + len(self.dropped)
         lines = [f"Staged {len(done)} of {total} file{'s' if total != 1 else ''} for your review.", ""]
-        lines += [
-            f"- `{i.file}`: {'created' if i.action == 'create' else 'edited'} by {i.editor}"
-            + (f", then repaired once by {i.repairer}" if i.repairer else "") for i in done
-        ]
-        open_items = [i for i in self.items if i.content is None]
+        for i in done:
+            adds, dels = response_grounding.diff_line_counts(self._original(i), i.content or "")
+            repaired_note = f", then repaired once by {i.repairer}" if i.repairer else ""
+            lines.append(
+                f"- `{i.file}`: {'created' if i.action == 'create' else 'edited'} by {i.editor}{repaired_note} "
+                f"(+{adds} -{dels})"
+            )
+        done_keys = {i.file.lower() for i in done}
+        open_items = [i for i in self.items if i.file.lower() not in done_keys]
         if open_items or self.dropped:
             lines += ["", "Not done:"]
             lines += [f"- `{i.file}`: {i.problem.splitlines()[0][:200] if i.problem else 'no editor was available'}"

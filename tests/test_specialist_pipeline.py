@@ -728,3 +728,132 @@ def test_other_runs_keep_the_standard_path(project, monkeypatch, capsys, no_casc
     Models(monkeypatch)
     _, state, _, _ = orchestrate(monkeypatch, capsys, project, task, *extra, review=review, only=("cline-gemini-flash",))
     assert "specialist_pipeline" not in state and state["attempts"]
+
+
+# ---------------------------------------------------------------- topological waves, parallel Wave 2, AST injection
+
+
+def test_compute_waves_groups_dependencies_and_handles_cycles(project):
+    plan_json = json.dumps([
+        {"file": "archiver.py", "action": "create", "goal": "core", "depends_on": []},
+        {"file": "cli.py", "action": "create", "goal": "cli", "depends_on": ["archiver.py"]},
+        {"file": "test_archiver.py", "action": "create", "goal": "tests", "depends_on": ["archiver.py"]},
+        {"file": "test_cli.py", "action": "create", "goal": "cli tests", "depends_on": ["cli.py"]},
+    ])
+    items = sp.parse_plan(plan_json, project)
+    waves, has_cycle = sp.compute_waves(items)
+    assert has_cycle is False
+    assert [[i.file for i in w] for w in waves] == [
+        ["archiver.py"],
+        ["cli.py", "test_archiver.py"],
+        ["test_cli.py"],
+    ]
+    assert [i.wave for i in items] == [1, 2, 2, 3]
+
+    # Cycle fallback returns sequential waves in original plan order
+    cyclic_json = json.dumps([
+        {"file": "a.py", "action": "create", "goal": "a", "depends_on": ["b.py"]},
+        {"file": "b.py", "action": "create", "goal": "b", "depends_on": ["a.py"]},
+    ])
+    cyclic_items = sp.parse_plan(cyclic_json, project)
+    seq_waves, has_cycle = sp.compute_waves(cyclic_items)
+    assert has_cycle is True
+    assert [[i.file for i in w] for w in seq_waves] == [["a.py"], ["b.py"]]
+
+
+def test_parallel_wave2_editing_injects_wave1_ast_signatures_and_isolates_failures(project, monkeypatch):
+    import threading
+    import time
+
+    plan_json = json.dumps([
+        {"file": "archiver.py", "action": "create", "goal": "add format_summary", "depends_on": []},
+        {"file": "cli.py", "action": "create", "goal": "use format_summary", "depends_on": ["archiver.py"]},
+        {"file": "test_archiver.py", "action": "create", "goal": "test format_summary", "depends_on": ["archiver.py"]},
+    ])
+    active_w2 = 0
+    peak_w2 = 0
+    lock = threading.Lock()
+    wave2_prompts: dict[str, str] = {}
+
+    def cohere_editor(messages):
+        nonlocal active_w2, peak_w2
+        user = messages[1]["content"]
+        if "FILE: archiver.py" in user:
+            return fenced(
+                "def format_summary(stats: dict, as_json: bool = False) -> dict:\n"
+                "    return {'archived': stats.get('archived', 0), 'format': 'json' if as_json else 'text'}"
+            )
+        with lock:
+            active_w2 += 1
+            peak_w2 = max(peak_w2, active_w2)
+        time.sleep(0.06)
+        try:
+            if "FILE: cli.py" in user:
+                wave2_prompts["cli.py"] = user
+                return fenced("from archiver import format_summary\nprint(format_summary({}, as_json=True))")
+            wave2_prompts["test_archiver.py"] = user
+            return fenced("from archiver import format_summary\nassert format_summary({})['archived'] == 0")
+        finally:
+            with lock:
+                active_w2 -= 1
+
+    Models(monkeypatch, groq=plan_json, cohere=cohere_editor)
+    run = Run(project, "Create archiver.py, cli.py, and test_archiver.py", max_parallel_editors=2)
+    assert run.outcome.status == "complete"
+    assert set(run.names) == {"archiver.py", "cli.py", "test_archiver.py"}
+    assert peak_w2 == 2
+    assert run.state["specialist_pipeline"]["waves"][0]["parallel"] is False
+    assert run.state["specialist_pipeline"]["waves"][1]["parallel"] is True
+    # Wave 1 live AST signature + return keys injected into BOTH parallel Wave 2 prompts
+    for fname in ("cli.py", "test_archiver.py"):
+        assert "LIVE SIGNATURES OF STAGED DEPENDENCY FILES" in wave2_prompts[fname]
+        assert "format_summary(stats: dict, as_json: bool=False) -> dict" in wave2_prompts[fname]
+        assert "dict{archived, format}" in wave2_prompts[fname]
+    # Deterministic summary includes diff counts
+    assert "(+2 -0)" in run.outcome.text
+
+    # Failure in one parallel Wave 2 file never discards the other Wave 2 file or Wave 1
+    def partial_fail_editor(messages):
+        user = messages[1]["content"]
+        if "FILE: archiver.py" in user:
+            return fenced("def format_summary(x=1):\n    return {'ok': True}")
+        if "FILE: cli.py" in user:
+            return "cannot edit right now"
+        return fenced("from archiver import format_summary\nassert format_summary()['ok']")
+
+    Models(monkeypatch, groq=plan_json, cohere=partial_fail_editor, cloudflare=partial_fail_editor, gemini=partial_fail_editor)
+    run2 = Run(project, "Create archiver.py, cli.py, and test_archiver.py", blocked={"copilot"}, max_parallel_editors=2)
+    assert run2.outcome.status == "incomplete"
+    assert set(run2.names) == {"archiver.py", "test_archiver.py"}
+    assert "- `cli.py`" in run2.outcome.text.split("Not done:")[1]
+
+
+def test_noop_trailing_newline_edit_is_rejected_and_never_staged(project, monkeypatch):
+    # c.txt has b"one\ntwo\n"; returning identical lines without trailing newline is a +0 -0 no-op
+    Models(monkeypatch, groq=plan("a.py", "c.txt"), cohere=[fenced("a = 1"), fenced("one\ntwo")])
+    run = Run(project, blocked={"copilot"})
+    assert "a.py" in run.names
+    assert "c.txt" not in run.names
+    assert str(project / "c.txt") not in run.pipeline.staged()
+
+
+def test_kwarg_attribute_access_is_not_treated_as_requested_file(project):
+    task = "Update cli.py to call format_summary(result, as_json=args.json) and update archiver.py"
+    assert sp.requested_files(task, project) == ["cli.py", "archiver.py"]
+
+
+def test_syntax_repaired_file_still_gets_one_test_failure_repair(project, monkeypatch):
+    models = Models(
+        monkeypatch,
+        groq=plan("a.py", "test_a.py"),
+        cohere=[fenced("a = 1"), fenced("def broken(:"), patch("assert 1 == 2", "assert 1 == 1")],
+        gemini=[fenced("assert 1 == 2")],
+        nvidia='{"file": "test_a.py", "fix": "fix assertion"}',
+    )
+    run = Run(project, "Create a.py and test_a.py", blocked={"copilot"},
+              tests=[result("failed", "1 failed", "test_a.py:1: AssertionError"), result("passed", "1 passed")])
+    assert run.outcome.status == "complete"
+    assert run.staged[-1] == ("test_a.py", "assert 1 == 1\n")
+    assert "Tests passed: 1 passed" in run.outcome.text
+
+

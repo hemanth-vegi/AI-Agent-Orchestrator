@@ -612,7 +612,7 @@ def parse_text_tool_calls(text: str, known: Iterable[str]) -> List[Dict[str, Any
 
 
 # Models often leave out the closing @@ or end a marker like a tag, so ">" and the end of the line close it too.
-INSPECT_MARKER_RE = re.compile(r"(?m)@@(READ|LIST):[ \t]*([^@\r\n<>]+?)[ \t]*(?:@@|>|\r?$)")
+INSPECT_MARKER_RE = re.compile(r"(?m)@@(READ_FILES|READ|LIST):[ \t]*([^@\r\n<>]+?)[ \t]*(?:@@|>|\r?$)")
 
 
 def is_empty_agent_text(text: str) -> bool:

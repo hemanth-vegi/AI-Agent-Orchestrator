@@ -127,6 +127,8 @@ def _run_case(root: Path, case_name: str, mode: str, *, approve: bool,
         "orchestrator_runtime.py",
         "provider_streaming.py",
         "project_tests.py",
+        "repo_context.py",
+        "response_grounding.py",
         "specialist_pipeline.py",
     ):
         shutil.copy2(SOURCE / name, app / name)

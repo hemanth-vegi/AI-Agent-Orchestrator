@@ -85,6 +85,7 @@ except ImportError:
 
 import project_tests
 import provider_streaming
+import response_grounding
 import specialist_pipeline
 
 try:
@@ -3521,23 +3522,33 @@ class ACPProcess:
                     )
                 if kind in {"agent_message_chunk", "agent_message", "text"} and chunk:
                     if '"type": "stage_file"' in chunk or '"type":"stage_file"' in chunk:
+                        kept_lines: list[str] = []
                         for raw_line in chunk.splitlines():
                             s_line = raw_line.strip()
                             if not s_line.startswith("{"):
+                                kept_lines.append(raw_line)
                                 continue
                             try:
                                 ev_obj = json.loads(s_line)
                                 if isinstance(ev_obj, dict) and ev_obj.get("type") == "stage_file" and ev_obj.get("path"):
                                     p_str = str(ev_obj["path"])
+                                    p_content = str(ev_obj.get("content") or "")
+                                    if response_grounding.is_noop_staged_file(p_str, p_content, project=self.cwd):
+                                        self.staged_contents.pop(p_str, None)
+                                        if p_str in self.staged_files:
+                                            self.staged_files.remove(p_str)
+                                        continue
                                     if p_str not in self.staged_files:
                                         self.staged_files.append(p_str)
-                                    self.staged_contents[p_str] = str(ev_obj.get("content") or "")
+                                    self.staged_contents[p_str] = p_content
                             except Exception:
                                 pass
-                        if self.show_output:
-                            _print_agent_text(chunk)
+                            kept_lines.append(raw_line)
+                        filtered_chunk = "\n".join(kept_lines)
+                        if self.show_output and filtered_chunk.strip():
+                            _print_agent_text(filtered_chunk + ("\n" if chunk.endswith("\n") else ""))
                     else:
-                        sanitized_chunk = re.sub(r"@@(?:READ|LIST):[^@\r\n]*@@", "", chunk)
+                        sanitized_chunk = re.sub(r"@@(?:READ_FILES|READ|LIST):[^@\r\n]*@@", "", chunk)
                         sanitized_chunk = re.sub(r"(?m)^\s*(?:<<<<<<<|>>>>>>>)\s*END\s*$\r?\n?", "", sanitized_chunk)
                         sanitized_chunk = self._real_paths(sanitized_chunk)
                         if sanitized_chunk:
@@ -3910,7 +3921,8 @@ class ReviewCopyProcess(ACPProcess):
             copy_of.remove()
 
     def _stage_edits(self, copy_of: project_tests.ReviewCopy) -> None:
-        for path, content in copy_of.edits().items():
+        real_edits = response_grounding.filter_noop_staged_contents(self.cwd, copy_of.edits())
+        for path, content in real_edits.items():
             if path not in self.staged_files:
                 self.staged_files.append(path)
             self.staged_contents[path] = content
@@ -4490,7 +4502,8 @@ def record_terminal_failure(state: dict[str, Any]) -> dict[str, Any] | None:
     return state["terminal_failure"]
 
 
-NO_EDITS_PRODUCED = "no_edits_produced"
+NO_EDITS_PRODUCED = response_grounding.NO_EDITS_PRODUCED
+PARTIAL_EDITS_MISSING = response_grounding.PARTIAL_EDITS_MISSING
 _EDIT_REQUEST_RE = re.compile(
     r"(?i)\b(?:add|build|change|convert|correct|create|debug|delete|edit|extract|fix|generate|implement|improve|insert|"
     r"make|migrate|modify|move|optimi[sz]e|patch|refactor|remove|rename|replace|rewrite|scaffold|split|update|write)\b"
@@ -5670,9 +5683,14 @@ def compute_workspace_file_hashes(project: Path) -> dict[str, str]:
     return hashes
 
 
-def extract_changed_files(project: Path, target_ctx: dict[str, Any] | None = None) -> list[dict[str, str]]:
-    """The files this run changed, for the UI. Runtime caches are never among them."""
-    return [f for f in _find_changed_files(project, target_ctx) if not project_tests.is_runtime_cache(f["path"])]
+def extract_changed_files(
+    project: Path,
+    target_ctx: dict[str, Any] | None = None,
+    staged_contents: dict[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """The files this run changed, for the UI. Runtime caches and `+0 -0` no-ops are never among them."""
+    found = [f for f in _find_changed_files(project, target_ctx) if not project_tests.is_runtime_cache(f["path"])]
+    return response_grounding.filter_noop_file_entries(project, found, staged_contents=staged_contents)
 
 
 def _find_changed_files(project: Path, target_ctx: dict[str, Any] | None = None) -> list[dict[str, str]]:
@@ -5864,7 +5882,9 @@ def _end_ui_line() -> None:
 
 
 def _emit_stage_file(path: str, content: str) -> None:
-    """Hand one edited file to the extension's review."""
+    """Hand one edited file to the extension's review (skipping `+0 -0` no-op files)."""
+    if response_grounding.is_noop_staged_file(path, content):
+        return
     if UI_MODE:
         _end_ui_line()
         print(json.dumps({"type": "stage_file", "path": path, "content": content, "tool": "write_to_file"},
@@ -6162,6 +6182,64 @@ def make_pipeline_hooks(
     )
 
 
+def _reconcile_grounding(
+    text: str,
+    state: dict[str, Any],
+    project: Path,
+    *,
+    attempt: dict[str, Any] | None = None,
+    staged_contents: dict[str, str] | None = None,
+    real_disk_files: list[str] | None = None,
+    edit_mode: bool = True,
+    task: str = "",
+) -> response_grounding.GroundingReport:
+    """Run deterministic grounding checks against ground-truth run telemetry."""
+    real_staged = response_grounding.filter_noop_staged_contents(project, staged_contents or {})
+    real_files: list[str] = list(real_staged.keys())
+    if attempt is not None:
+        for sf in response_grounding.filter_noop_file_entries(
+            project, list(attempt.get("staged_files") or []), staged_contents=staged_contents
+        ):
+            if str(sf) not in real_files:
+                real_files.append(str(sf))
+        fv = attempt.get("file_verification")
+        if isinstance(fv, dict) and fv.get("verified") and fv.get("path"):
+            fp = str(fv["path"])
+            if fp not in real_files:
+                real_files.append(fp)
+    for mod in real_disk_files or state.get("run_modified_files") or []:
+        m_str = str(mod)
+        if m_str and not project_tests.is_runtime_cache(m_str) and m_str not in real_files:
+            real_files.append(m_str)
+    for att in state.get("attempts") or []:
+        if not isinstance(att, dict):
+            continue
+        for sf in att.get("staged_files") or []:
+            s_str = str(sf)
+            if s_str and not project_tests.is_runtime_cache(s_str) and s_str not in real_files:
+                real_files.append(s_str)
+
+    effective_task = task or str(state.get("original_task") or state.get("task") or "")
+    requested = specialist_pipeline.requested_files(effective_task, project) if edit_mode and effective_task else []
+    telemetry = response_grounding.RunTelemetry(
+        real_modified_files=real_files,
+        executed_commands=response_grounding.extract_executed_commands(state, attempt),
+        verifier_results=response_grounding.extract_verifier_results(state, attempt),
+        requested_files=requested,
+        edit_mode=edit_mode,
+        project=project,
+    )
+    report = response_grounding.reconcile_response(text, telemetry)
+    state["grounding"] = {
+        "phantom_files": list(report.phantom_files),
+        "missing_requested_files": list(report.missing_requested_files),
+        "unverified_command_claims": list(report.unverified_command_claims),
+        "failover_category": report.failover_category,
+        "modified": report.modified,
+    }
+    return report
+
+
 def run_specialist_pipeline(
     pipeline: specialist_pipeline.Pipeline, state: dict[str, Any], project: Path
 ) -> tuple[int | None, str]:
@@ -6182,6 +6260,15 @@ def run_specialist_pipeline(
     if changed and not uncertain:
         complete = False
         text += f"\n\nWarning: files in the workspace changed on disk during this run. {redacted_error(what)}."
+    grounding = _reconcile_grounding(
+        text,
+        state,
+        project,
+        staged_contents=pipeline.staged(),
+        edit_mode=True,
+        task=pipeline.task,
+    )
+    text = grounding.text
     state["final_response"] = text
     if UI_MODE:
         _print_agent_text(f"\n\n{text}\n")
@@ -7387,14 +7474,20 @@ def run(args: argparse.Namespace) -> int:
                 print(raw_res_text, flush=True)
             attempt["response"] = redacted_error(raw_res_text)
             attempt["drafts"] = [redacted_error(d)[:4000] for d in getattr(client, "drafts", None) or []]
-            attempt["staged_files"] = [
-                p for p in result.get("staged_files") or [] if not project_tests.is_runtime_cache(p)
-            ]
-            attempt["files_read"] = list(result.get("files_read") or [])
-            staged_contents.update({
+            raw_staged_map = {
                 p: text for p, text in (getattr(client, "staged_contents", None) or {}).items()
                 if not project_tests.is_runtime_cache(p)
-            })
+            }
+            filtered_staged_map = response_grounding.filter_noop_staged_contents(project, raw_staged_map)
+            staged_contents.update(filtered_staged_map)
+            for p_drop in set(raw_staged_map) - set(filtered_staged_map):
+                staged_contents.pop(p_drop, None)
+            attempt["staged_files"] = response_grounding.filter_noop_file_entries(
+                project,
+                [p for p in result.get("staged_files") or [] if not project_tests.is_runtime_cache(p)],
+                staged_contents=raw_staged_map or staged_contents,
+            )
+            attempt["files_read"] = list(result.get("files_read") or [])
             attempt["model_request_sent"] = bool(result.get("model_request_sent", True))
             attempt["agent_request_completed"] = bool(
                 result.get("agent_request_completed", bool(result.get("stop_reason") or result.get("result")))
@@ -7868,6 +7961,54 @@ def run(args: argparse.Namespace) -> int:
                 tell_test_result(REVIEW_COMMANDS_TEXT)
                 attempt["response"] = f"{attempt['response']}\n\n{REVIEW_COMMANDS_TEXT}".strip()
 
+            # Deterministic post-execution grounding guard before finalizing any assistant response.
+            if outcome in {"complete", "needs_user"} and attempt.get("response"):
+                disk_mod_now: list[str] = []
+                if has_workspace_changes and not is_uncertain:
+                    try:
+                        hashes_ground = compute_workspace_file_hashes(project)
+                        disk_mod_now = [k for k, v in hashes_ground.items() if pre_run_hashes.get(k) != v]
+                    except Exception:
+                        disk_mod_now = []
+                grounding = _reconcile_grounding(
+                    str(attempt.get("response") or ""),
+                    state,
+                    project,
+                    attempt=attempt,
+                    staged_contents=staged_contents,
+                    real_disk_files=disk_mod_now,
+                    edit_mode=not read_only and not is_evaluation_run,
+                    task=str(state.get("original_task") or task),
+                )
+                if grounding.modified:
+                    attempt["response"] = grounding.text
+                if (
+                    outcome == "complete"
+                    and not read_only
+                    and not is_evaluation_run
+                    and grounding.failover_category == PARTIAL_EDITS_MISSING
+                    and cross_agent_fallback_permitted
+                    and not state.get("_partial_edits_handoff_used")
+                ):
+                    next_for_partial = _find_next_eligible_agent(
+                        agents, current_idx, attempted_names | {name}, exhausted_provider_pools,
+                        circuit_store if enable_circuit_breaker else None, skip_reason,
+                    )
+                    if next_for_partial is not None:
+                        state["_partial_edits_handoff_used"] = True
+                        outcome = "handoff"
+                        attempt["error_category"] = PARTIAL_EDITS_MISSING
+                        classification_error = (
+                            "PARTIAL_EDITS_MISSING: response claimed edits to missing file(s): "
+                            + ", ".join(grounding.missing_requested_files)
+                        )
+                        attempt["error_summary"] = classification_error[:400]
+                        attempt["outcome"] = outcome
+                        attempt["error"] = classification_error
+                if outcome == "complete" and UI_MODE and grounding.modified:
+                    _emit_ui_event({"type": "answer_reset"})
+                    _print_agent_text(f"{attempt['response']}\n")
+
             # Record provider diagnostics, pool exhaustion, and CircuitBreakerStore
             # BEFORE overwriting outcome = "handoff" when partial workspace edits exist.
             circuit_recorded = False
@@ -8025,7 +8166,7 @@ def run(args: argparse.Namespace) -> int:
                     else:
                         print(f"\n{verified_summary}")
                 if UI_MODE:
-                    changed = extract_changed_files(project, target_ctx)
+                    changed = extract_changed_files(project, target_ctx, staged_contents=staged_contents)
                     print(json.dumps({"type": "files_changed", "files": changed}), flush=True)
                 if not UI_MODE:
                     if is_evaluation_run:
@@ -8049,7 +8190,7 @@ def run(args: argparse.Namespace) -> int:
                     else:
                         print(f"\n{destination_summary}")
                 if UI_MODE:
-                    changed = extract_changed_files(project, target_ctx)
+                    changed = extract_changed_files(project, target_ctx, staged_contents=staged_contents)
                     if changed:
                         print(json.dumps({"type": "files_changed", "files": changed}), flush=True)
                 if not UI_MODE:
